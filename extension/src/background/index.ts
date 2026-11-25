@@ -349,6 +349,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return;
     }
 
+    if (msg.type === "focus_tab") {
+      const tabId = Number(msg.tabId);
+      const info = await chrome.tabs.update(tabId, { active: true });
+      if (info?.windowId !== undefined) {
+        await chrome.windows.update(info.windowId, { focused: true });
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (msg.type === "settings_updated") {
       settings = await loadSettings();
       hub.updateSettings(settings);

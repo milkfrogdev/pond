@@ -13,26 +13,45 @@ const valPort = document.getElementById("val-port") as HTMLElement;
 const tabCountEl = document.getElementById("tab-count") as HTMLElement;
 const tabsListEl = document.getElementById("tabs-list") as HTMLElement;
 const btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
+const themeIconSlot = document.getElementById("popup-theme-icon") as HTMLElement;
 const btnOptions = document.getElementById("btn-options") as HTMLButtonElement;
 const btnReconnect = document.getElementById("btn-reconnect") as HTMLButtonElement;
 const btnAdopt = document.getElementById("btn-adopt") as HTMLButtonElement;
 const btnUnpair = document.getElementById("btn-unpair") as HTMLButtonElement;
 
-function renderStatus(status: PondRuntimeStatus): void {
+const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+const MOON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+const TAB_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>`;
+
+function syncThemeIcon(effective: "light" | "dark"): void {
+  const isDark = effective === "dark";
+  themeIconSlot.innerHTML = isDark ? SUN_SVG : MOON_SVG;
+  themeIconSlot.classList.remove("theme-icon-swap");
+  void themeIconSlot.offsetWidth;
+  themeIconSlot.classList.add("theme-icon-swap");
+  btnTheme.dataset.tip = isDark ? "切换到浅色外观" : "切换到深色外观";
+}
+
+function updatePill(status: PondRuntimeStatus): void {
+  const labelEl = pillEl.querySelector(".status-label") as HTMLElement;
   pillEl.className = "status-pill";
   if (status.connectionState === "connected") {
     pillEl.classList.add("ok");
-    pillEl.textContent = "已连接";
+    labelEl.textContent = "已连接";
   } else if (status.connectionState === "connecting") {
     pillEl.classList.add("warn");
-    pillEl.textContent = "连接中";
+    labelEl.textContent = "连接中";
   } else if (status.connectionState === "error") {
     pillEl.classList.add("bad");
-    pillEl.textContent = "未连通";
+    labelEl.textContent = "未连通";
   } else {
     pillEl.classList.add("muted");
-    pillEl.textContent = status.paired ? "待重连" : "未配对";
+    labelEl.textContent = status.paired ? "待重连" : "未配对";
   }
+}
+
+function renderStatus(status: PondRuntimeStatus): void {
+  updatePill(status);
 
   cardUnpaired.classList.toggle("hidden", status.paired);
   cardPaired.classList.toggle("hidden", !status.paired);
@@ -40,6 +59,7 @@ function renderStatus(status: PondRuntimeStatus): void {
   valPort.textContent = String(status.relayPort);
 
   tabCountEl.textContent = String(status.tabs.length);
+  tabCountEl.classList.toggle("has-items", status.tabs.length > 0);
   tabsListEl.innerHTML = "";
   if (status.tabs.length === 0) {
     const empty = document.createElement("div");
@@ -52,6 +72,11 @@ function renderStatus(status: PondRuntimeStatus): void {
   for (const tab of status.tabs) {
     const row = document.createElement("div");
     row.className = "row-item";
+
+    const ico = document.createElement("span");
+    ico.className = "row-icon";
+    ico.setAttribute("aria-hidden", "true");
+    ico.innerHTML = TAB_SVG;
 
     const main = document.createElement("div");
     main.className = "row-main";
@@ -69,8 +94,10 @@ function renderStatus(status: PondRuntimeStatus): void {
       // keep fallback
     }
     const hostSpan = document.createElement("span");
+    hostSpan.className = "row-host";
     hostSpan.textContent = host;
     const tagSpan = document.createElement("span");
+    tagSpan.className = tab.adopted ? "session-tag is-adopted" : "session-tag";
     tagSpan.textContent = tab.adopted ? "已接管" : tab.session;
     sub.append(hostSpan, tagSpan);
     main.append(title, sub);
@@ -88,7 +115,7 @@ function renderStatus(status: PondRuntimeStatus): void {
       }
     };
 
-    row.append(main, releaseBtn);
+    row.append(ico, main, releaseBtn);
     tabsListEl.appendChild(row);
   }
 }
@@ -130,7 +157,8 @@ btnTheme.addEventListener("click", async () => {
   const current = resolveEffectiveTheme(s.theme);
   const nextTheme = current === "dark" ? "light" : "dark";
   await saveSettings({ ...s, theme: nextTheme });
-  applyTheme(nextTheme);
+  const effective = applyTheme(nextTheme);
+  syncThemeIcon(effective);
 });
 
 btnOptions.addEventListener("click", () => {
@@ -166,7 +194,8 @@ btnUnpair.addEventListener("click", async () => {
 async function boot(): Promise<void> {
   initTooltips();
   const s = await loadSettings();
-  applyTheme(s.theme);
+  const effective = applyTheme(s.theme);
+  syncThemeIcon(effective);
   await refresh();
 }
 
