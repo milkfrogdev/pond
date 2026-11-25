@@ -1,7 +1,9 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
 
 use crate::client::RelayClient;
 use crate::config::PondPaths;
@@ -44,28 +46,39 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pond_snapshot",
-            "description": "Return a compact @e1..@eN interactive outline of the active page.",
+            "description": "Return a compact @e1..@eN interactive outline of the active page (pierces open Shadow DOM).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
-                    "max_elements": { "type": "integer" }
+                    "max_elements": { "type": "integer" },
+                    "viewport_only": { "type": "boolean" },
+                    "scope": { "type": "string" }
                 }
             }
         }),
         json!({
             "name": "pond_act",
-            "description": "Perform click, fill, press, hover, scroll, wait, or eval on a page.",
+            "description": "Perform browser interactions: click, fill, select, press (supports combos like Control+K), hover, scroll, wait, eval, read, upload, back, forward, or reload.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["click", "fill", "press", "hover", "scroll", "wait", "eval"] },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "click", "fill", "select", "press", "hover", "scroll",
+                            "wait", "eval", "read", "upload", "back", "forward", "reload"
+                        ]
+                    },
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
                     "target": { "type": "string" },
                     "value": { "type": "string" },
                     "key": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "scope": { "type": "string" },
+                    "max_chars": { "type": "integer" },
                     "world": { "type": "string", "enum": ["isolated", "main"] },
                     "timeout_ms": { "type": "integer" },
                     "force": { "type": "boolean" }
@@ -123,10 +136,21 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+#[cfg(test)]
 pub async fn handle_rpc_line(
     line: &str,
     paths: &PondPaths,
     port: u16,
+) -> Option<Value> {
+    let client = RelayClient::new(paths, port).ok().map(Arc::new);
+    handle_rpc_line_with_client(line, paths, port, client).await
+}
+
+async fn handle_rpc_line_with_client(
+    line: &str,
+    paths: &PondPaths,
+    port: u16,
+    shared_client: Option<Arc<RelayClient>>,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -178,7 +202,7 @@ pub async fn handle_rpc_line(
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let tool_res = dispatch_tool(paths, port, tool_name, args).await;
+            let tool_res = dispatch_tool(paths, port, shared_client, tool_name, args).await;
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -194,10 +218,19 @@ pub async fn handle_rpc_line(
     Some(resp)
 }
 
-async fn dispatch_tool(paths: &PondPaths, port: u16, name: &str, args: Value) -> Value {
-    let client = match RelayClient::new(paths, port) {
-        Ok(c) => c,
-        Err(e) => return mcp_error(e),
+async fn dispatch_tool(
+    paths: &PondPaths,
+    port: u16,
+    shared_client: Option<Arc<RelayClient>>,
+    name: &str,
+    args: Value,
+) -> Value {
+    let client = match shared_client {
+        Some(c) => c,
+        None => match RelayClient::new(paths, port) {
+            Ok(c) => Arc::new(c),
+            Err(e) => return mcp_error(e),
+        },
     };
 
     match name {
@@ -227,7 +260,19 @@ async fn dispatch_tool(paths: &PondPaths, port: u16, name: &str, args: Value) ->
                 .to_string();
             if !matches!(
                 action.as_str(),
-                "click" | "fill" | "press" | "hover" | "scroll" | "wait" | "eval"
+                "click"
+                    | "fill"
+                    | "select"
+                    | "press"
+                    | "hover"
+                    | "scroll"
+                    | "wait"
+                    | "eval"
+                    | "read"
+                    | "upload"
+                    | "back"
+                    | "forward"
+                    | "reload"
             ) {
                 return mcp_error(format!("Unsupported action: {action}"));
             }
@@ -316,22 +361,34 @@ fn mcp_error(msg: String) -> Value {
 
 pub async fn run_mcp_stdio(paths: PondPaths, port: u16) -> Result<(), String> {
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let shared_client = RelayClient::new(&paths, port).ok().map(Arc::new);
+    let paths = Arc::new(paths);
     let mut lines = BufReader::new(stdin).lines();
+    let mut handles = Vec::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim();
+        let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(resp) = handle_rpc_line(trimmed, &paths, port).await {
-            let encoded = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
-            stdout
-                .write_all(format!("{encoded}\n").as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            stdout.flush().await.map_err(|e| e.to_string())?;
-        }
+        let paths_cloned = Arc::clone(&paths);
+        let client_cloned = shared_client.clone();
+        let out_cloned = Arc::clone(&stdout);
+        handles.push(tokio::spawn(async move {
+            if let Some(resp) =
+                handle_rpc_line_with_client(&trimmed, &paths_cloned, port, client_cloned).await
+            {
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let mut guard = out_cloned.lock().await;
+                    let _ = guard.write_all(format!("{encoded}\n").as_bytes()).await;
+                    let _ = guard.flush().await;
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
     }
     Ok(())
 }

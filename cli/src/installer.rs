@@ -53,7 +53,12 @@ pub fn agent_config_path(target: AgentTarget) -> Result<PathBuf, String> {
     })
 }
 
-pub fn upsert_json_mcp(path: &Path, exe_path: &Path, port: u16) -> Result<(), String> {
+pub fn upsert_json_mcp(
+    path: &Path,
+    exe_path: &Path,
+    port: u16,
+    custom_pond_home: Option<&str>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -77,13 +82,14 @@ pub fn upsert_json_mcp(path: &Path, exe_path: &Path, port: u16) -> Result<(), St
         .as_object_mut()
         .ok_or_else(|| format!("mcpServers is not an object in {}", path.display()))?;
 
-    servers.insert(
-        "pond".to_string(),
-        json!({
-            "command": exe_path.to_string_lossy(),
-            "args": ["mcp", "--port", port.to_string()]
-        }),
-    );
+    let mut entry = json!({
+        "command": exe_path.to_string_lossy(),
+        "args": ["mcp", "--port", port.to_string()]
+    });
+    if let Some(home) = custom_pond_home.map(str::trim).filter(|s| !s.is_empty()) {
+        entry["env"] = json!({ "POND_HOME": home });
+    }
+    servers.insert("pond".to_string(), entry);
 
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     fs::write(path, format!("{formatted}\n")).map_err(|e| e.to_string())?;
@@ -112,7 +118,12 @@ pub fn remove_json_mcp(path: &Path) -> Result<bool, String> {
     Ok(removed)
 }
 
-pub fn upsert_codex_toml(path: &Path, exe_path: &Path, port: u16) -> Result<(), String> {
+pub fn upsert_codex_toml(
+    path: &Path,
+    exe_path: &Path,
+    port: u16,
+    custom_pond_home: Option<&str>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -139,6 +150,11 @@ pub fn upsert_codex_toml(path: &Path, exe_path: &Path, port: u16) -> Result<(), 
     args.push("--port");
     args.push(port.to_string());
     pond_tbl["args"] = toml_edit::value(args);
+    if let Some(home) = custom_pond_home.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut env_tbl = Table::new();
+        env_tbl["POND_HOME"] = toml_edit::value(home);
+        pond_tbl["env"] = Item::Table(env_tbl);
+    }
     mcp_servers["pond"] = Item::Table(pond_tbl);
 
     fs::write(path, doc.to_string()).map_err(|e| e.to_string())?;
@@ -165,14 +181,20 @@ pub fn remove_codex_toml(path: &Path) -> Result<bool, String> {
 }
 
 pub fn install_for_targets(targets: &[AgentTarget], exe_path: &Path, port: u16) -> Result<Vec<String>, String> {
+    let custom_home = std::env::var("POND_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut updated = Vec::new();
     for &target in targets {
         for sub in target.expand() {
             let cfg_path = agent_config_path(sub)?;
             match sub {
-                AgentTarget::Codex => upsert_codex_toml(&cfg_path, exe_path, port)?,
+                AgentTarget::Codex => {
+                    upsert_codex_toml(&cfg_path, exe_path, port, custom_home.as_deref())?
+                }
                 AgentTarget::Antigravity | AgentTarget::Claude | AgentTarget::Cursor => {
-                    upsert_json_mcp(&cfg_path, exe_path, port)?;
+                    upsert_json_mcp(&cfg_path, exe_path, port, custom_home.as_deref())?;
                 }
                 AgentTarget::All => {}
             }
@@ -202,26 +224,35 @@ pub fn uninstall_for_targets(targets: &[AgentTarget]) -> Result<Vec<String>, Str
     Ok(removed_list)
 }
 
-pub fn vbs_launcher_path(paths: &PondPaths) -> PathBuf {
+pub fn legacy_vbs_launcher_path(paths: &PondPaths) -> PathBuf {
     paths.home_dir.join("pond-relay.vbs")
 }
 
-pub fn render_vbs_launcher(exe_path: &Path, port: u16) -> String {
-    let escaped = exe_path.to_string_lossy().replace('"', "\"\"");
+pub fn render_hidden_ps_command(exe_path: &Path, port: u16, custom_pond_home: Option<&str>) -> String {
+    let escaped_exe = exe_path.to_string_lossy().replace('\'', "''");
+    let env_prefix = match custom_pond_home.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(home) => format!("$env:POND_HOME='{}'; ", home.replace('\'', "''")),
+        None => String::new(),
+    };
     format!(
-        "Set ws = CreateObject(\"WScript.Shell\")\r\nws.Run \"\"\"{escaped}\"\" serve --port {port}\", 0, False\r\n"
+        "{env_prefix}& '{escaped_exe}' serve --port {port}"
     )
 }
 
 #[cfg(windows)]
 pub fn install_windows_relay_task(paths: &PondPaths, exe_path: &Path, port: u16) -> Result<(), String> {
     paths.ensure_dir().map_err(|e| e.to_string())?;
-    let vbs_path = vbs_launcher_path(paths);
-    fs::write(&vbs_path, render_vbs_launcher(exe_path, port)).map_err(|e| e.to_string())?;
-
-    let vbs_arg = format!("\\\"{}\\\"", vbs_path.to_string_lossy().replace('\'', "''"));
+    let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
+    let custom_home = std::env::var("POND_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let inner = render_hidden_ps_command(exe_path, port, custom_home.as_deref());
+    let escaped_inner = inner.replace('"', "`\"");
+    let task_arg = format!("-NoProfile -WindowStyle Hidden -Command \"{escaped_inner}\"");
+    let escaped_arg = task_arg.replace('\'', "''");
     let ps_cmd = format!(
-        "$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '{vbs_arg}'; \
+        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{escaped_arg}'; \
          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; \
          Register-ScheduledTask -TaskName '{RELAY_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null"
@@ -273,7 +304,7 @@ pub fn uninstall_windows_relay_task(paths: &PondPaths) -> Result<(), String> {
         ])
         .stdin(Stdio::null())
         .status();
-    let _ = fs::remove_file(vbs_launcher_path(paths));
+    let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
     Ok(())
 }
 
@@ -294,12 +325,13 @@ mod tests {
         fs::write(&cfg, r#"{"mcpServers":{"other":{"command":"echo"}}}"#).unwrap();
 
         let exe = PathBuf::from(r"C:\Tools\pond.exe");
-        upsert_json_mcp(&cfg, &exe, 19816).unwrap();
+        upsert_json_mcp(&cfg, &exe, 19816, Some(r"D:\custom-pond")).unwrap();
 
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(parsed["mcpServers"]["other"]["command"], "echo");
         assert_eq!(parsed["mcpServers"]["pond"]["command"], r"C:\Tools\pond.exe");
         assert_eq!(parsed["mcpServers"]["pond"]["args"][0], "mcp");
+        assert_eq!(parsed["mcpServers"]["pond"]["env"]["POND_HOME"], r"D:\custom-pond");
 
         assert!(remove_json_mcp(&cfg).unwrap());
         let after: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
@@ -315,12 +347,13 @@ mod tests {
         fs::write(&cfg, original).unwrap();
 
         let exe = PathBuf::from(r"C:\Tools\pond.exe");
-        upsert_codex_toml(&cfg, &exe, 19816).unwrap();
+        upsert_codex_toml(&cfg, &exe, 19816, Some(r"D:\custom-pond")).unwrap();
 
         let content = fs::read_to_string(&cfg).unwrap();
         assert!(content.contains("# keep this comment"));
         assert!(content.contains("[mcp_servers.node_repl]"));
         assert!(content.contains("[mcp_servers.pond]"));
+        assert!(content.contains("POND_HOME"));
 
         assert!(remove_codex_toml(&cfg).unwrap());
         let after = fs::read_to_string(&cfg).unwrap();

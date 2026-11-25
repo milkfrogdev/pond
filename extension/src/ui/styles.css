@@ -410,7 +410,8 @@ input {
   border: 1px solid var(--line);
 }
 
-.btn-danger-ghost:hover {
+.btn-danger-ghost:hover,
+.btn-danger-ghost.is-arming {
   background: var(--bad-soft);
   border-color: var(--bad-line);
   color: var(--bad);
@@ -599,6 +600,39 @@ input {
 .row-main {
   min-width: 0;
   flex: 1;
+}
+
+.row-main.clickable {
+  cursor: pointer;
+}
+
+.row-main.clickable:hover .row-title {
+  color: var(--accent);
+}
+
+.pair-hint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.pair-hint-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.duration-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 
 .row-title {
@@ -1354,12 +1388,16 @@ body.options-page {
     gap: 8px;
   }
 
-  .pair-form {
+  body.options-page .pair-form {
     flex-wrap: wrap;
   }
 
   .field-input {
     font-size: 16px;
+  }
+
+  body.popup-page .field-input::placeholder {
+    font-size: 13px;
   }
 
   .setting-row {

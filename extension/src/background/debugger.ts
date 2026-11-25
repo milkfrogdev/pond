@@ -10,6 +10,8 @@ const BLOCKED_SCHEMES = [
   "about:config",
 ];
 
+const SESSION_STATE_KEY = "pond_hub_state_v1";
+
 export function isUrlAllowed(url: string): boolean {
   const lower = url.trim().toLowerCase();
   return !BLOCKED_SCHEMES.some((prefix) => lower.startsWith(prefix));
@@ -24,11 +26,42 @@ interface InternalTabRecord {
   lastUsedAt: number;
 }
 
+interface PersistedHubState {
+  tabs: Array<{
+    tabId: number;
+    session: string;
+    adopted: boolean;
+    handoffActive: boolean;
+    lastUsedAt: number;
+  }>;
+  groupIds: Array<[number, number]>;
+}
+
+interface IsolatedWorldEntry {
+  frameId: string;
+  contextId: number;
+}
+
+interface CdpEvalResponse {
+  result?: {
+    type?: string;
+    value?: unknown;
+    objectId?: string;
+    description?: string;
+  };
+  exceptionDetails?: {
+    text?: string;
+    exception?: { description?: string; value?: unknown };
+  };
+}
+
 export class DebuggerHub {
   private tabsById = new Map<number, InternalTabRecord>();
   private sessionTabId = new Map<string, number>();
   private groupIdsByWindow = new Map<number, number>();
+  private isolatedContexts = new Map<number, IsolatedWorldEntry>();
   private settings: PondSettings;
+  private hydratePromise: Promise<void> | null = null;
 
   constructor(settings: PondSettings) {
     this.settings = settings;
@@ -36,6 +69,67 @@ export class DebuggerHub {
 
   updateSettings(next: PondSettings): void {
     this.settings = next;
+  }
+
+  async ensureHydrated(): Promise<void> {
+    if (!this.hydratePromise) {
+      this.hydratePromise = this.hydrateFromSessionStorage();
+    }
+    await this.hydratePromise;
+  }
+
+  private async hydrateFromSessionStorage(): Promise<void> {
+    if (typeof chrome === "undefined" || !chrome.storage?.session) return;
+    try {
+      const data = await chrome.storage.session.get(SESSION_STATE_KEY);
+      const saved = data[SESSION_STATE_KEY] as PersistedHubState | undefined;
+      if (!saved) return;
+
+      for (const [winId, grpId] of saved.groupIds || []) {
+        this.groupIdsByWindow.set(winId, grpId);
+      }
+
+      for (const rec of saved.tabs || []) {
+        try {
+          const info = await chrome.tabs.get(rec.tabId);
+          if (info.id !== undefined) {
+            this.tabsById.set(rec.tabId, {
+              tabId: rec.tabId,
+              session: rec.session,
+              adopted: rec.adopted,
+              attached: false,
+              handoffActive: rec.handoffActive,
+              lastUsedAt: rec.lastUsedAt,
+            });
+            this.sessionTabId.set(rec.session, rec.tabId);
+          }
+        } catch {
+          // Tab was closed while SW was suspended
+        }
+      }
+      await this.persistSessionState();
+    } catch {
+      // Non-fatal: start fresh in memory
+    }
+  }
+
+  private async persistSessionState(): Promise<void> {
+    if (typeof chrome === "undefined" || !chrome.storage?.session) return;
+    try {
+      const payload: PersistedHubState = {
+        tabs: Array.from(this.tabsById.values()).map((t) => ({
+          tabId: t.tabId,
+          session: t.session,
+          adopted: t.adopted,
+          handoffActive: t.handoffActive,
+          lastUsedAt: t.lastUsedAt,
+        })),
+        groupIds: Array.from(this.groupIdsByWindow.entries()),
+      };
+      await chrome.storage.session.set({ [SESSION_STATE_KEY]: payload });
+    } catch {
+      // Best-effort persistence
+    }
   }
 
   getTabIdForSession(session: string): number | undefined {
@@ -47,15 +141,23 @@ export class DebuggerHub {
     if (rec) {
       rec.handoffActive = active;
       rec.lastUsedAt = Date.now();
+      void this.persistSessionState();
     }
   }
 
   touchTab(tabId: number): void {
     const rec = this.tabsById.get(tabId);
-    if (rec) rec.lastUsedAt = Date.now();
+    if (rec) {
+      rec.lastUsedAt = Date.now();
+    }
+  }
+
+  invalidateIsolatedContext(tabId: number): void {
+    this.isolatedContexts.delete(tabId);
   }
 
   async ensureSessionTab(session: string, initialUrl?: string): Promise<number> {
+    await this.ensureHydrated();
     const existingId = this.sessionTabId.get(session);
     if (existingId !== undefined) {
       try {
@@ -90,10 +192,12 @@ export class DebuggerHub {
 
     await this.placeInGroup(tabId, created.windowId);
     await this.attach(tabId);
+    void this.persistSessionState();
     return tabId;
   }
 
   async adoptTab(tabId: number, session: string): Promise<ManagedTabInfo> {
+    await this.ensureHydrated();
     const info = await chrome.tabs.get(tabId);
     if (info.url && !isUrlAllowed(info.url)) {
       throw new Error(`Refusing to attach to internal browser page: ${info.url}`);
@@ -117,6 +221,7 @@ export class DebuggerHub {
     });
     this.sessionTabId.set(session, tabId);
     await this.attach(tabId);
+    void this.persistSessionState();
     return {
       tabId,
       session,
@@ -138,13 +243,19 @@ export class DebuggerHub {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes("already attached")) {
         if (rec) rec.attached = true;
-        return;
+      } else {
+        throw new Error(`Failed to attach debugger to tab ${tabId}: ${msg}`);
       }
-      throw new Error(`Failed to attach debugger to tab ${tabId}: ${msg}`);
+    }
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+    } catch {
+      // Non-fatal if Page domain already enabled or transitioning
     }
   }
 
   async detachAndMaybeClose(tabId: number, forceClose = false): Promise<void> {
+    await this.ensureHydrated();
     const rec = this.tabsById.get(tabId);
     this.cleanupTab(tabId);
     try {
@@ -162,6 +273,7 @@ export class DebuggerHub {
   }
 
   async closeSessionGroup(session: string): Promise<number> {
+    await this.ensureHydrated();
     const toClose: number[] = [];
     for (const rec of this.tabsById.values()) {
       if (rec.session === session) toClose.push(rec.tabId);
@@ -173,6 +285,7 @@ export class DebuggerHub {
   }
 
   async recycleIdleTabs(): Promise<void> {
+    await this.ensureHydrated();
     if (!this.settings.idleMinutes || this.settings.idleMinutes <= 0) return;
     const cutoff = Date.now() - this.settings.idleMinutes * 60_000;
     const staleIds: number[] = [];
@@ -187,6 +300,7 @@ export class DebuggerHub {
   }
 
   async listManagedTabs(filterSession?: string): Promise<ManagedTabInfo[]> {
+    await this.ensureHydrated();
     const out: ManagedTabInfo[] = [];
     for (const rec of this.tabsById.values()) {
       if (filterSession && rec.session !== filterSession) continue;
@@ -211,6 +325,7 @@ export class DebuggerHub {
   handleDetached(tabId: number): void {
     const rec = this.tabsById.get(tabId);
     if (rec) rec.attached = false;
+    this.isolatedContexts.delete(tabId);
   }
 
   handleTabRemoved(tabId: number): void {
@@ -218,12 +333,14 @@ export class DebuggerHub {
   }
 
   private cleanupTab(tabId: number): void {
+    this.isolatedContexts.delete(tabId);
     const rec = this.tabsById.get(tabId);
     if (!rec) return;
     this.tabsById.delete(tabId);
     if (this.sessionTabId.get(rec.session) === tabId) {
       this.sessionTabId.delete(rec.session);
     }
+    void this.persistSessionState();
   }
 
   private async placeInGroup(tabId: number, windowId?: number): Promise<void> {
@@ -246,8 +363,9 @@ export class DebuggerHub {
         color: this.settings.groupColor,
         collapsed: this.settings.autoCollapseGroup,
       });
+      void this.persistSessionState();
     } catch {
-      // Grouping can fail if window is closing or incognito mismatch; non-fatal
+      // Non-fatal if window is closing or incognito mismatch
     }
   }
 
@@ -258,6 +376,111 @@ export class DebuggerHub {
   ): Promise<T> {
     await this.attach(tabId);
     this.touchTab(tabId);
-    return (await chrome.debugger.sendCommand({ tabId }, method, params)) as T;
+    try {
+      const res = await chrome.debugger.sendCommand({ tabId }, method, params);
+      return (res ?? {}) as T;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("debugger is not attached")) {
+        const rec = this.tabsById.get(tabId);
+        if (rec) rec.attached = false;
+        this.isolatedContexts.delete(tabId);
+        await this.attach(tabId);
+        const retry = await chrome.debugger.sendCommand({ tabId }, method, params);
+        return (retry ?? {}) as T;
+      }
+      throw err;
+    }
+  }
+
+  private async getOrCreateIsolatedContext(tabId: number): Promise<number> {
+    const cached = this.isolatedContexts.get(tabId);
+    if (cached) return cached.contextId;
+
+    const tree = await this.sendCdp<{ frameTree?: { frame?: { id?: string } } }>(
+      tabId,
+      "Page.getFrameTree",
+    );
+    const frameId = tree.frameTree?.frame?.id;
+    if (!frameId) {
+      throw new Error("Unable to determine main frame ID for isolated world");
+    }
+    const world = await this.sendCdp<{ executionContextId: number }>(
+      tabId,
+      "Page.createIsolatedWorld",
+      {
+        frameId,
+        worldName: "pond_isolated",
+        grantUniveralAccess: false,
+      },
+    );
+    this.isolatedContexts.set(tabId, {
+      frameId,
+      contextId: world.executionContextId,
+    });
+    return world.executionContextId;
+  }
+
+  async evalExpr<T = unknown>(
+    tabId: number,
+    expression: string,
+    world: "ISOLATED" | "MAIN" = "ISOLATED",
+    returnByValue = true,
+  ): Promise<T> {
+    const runOnce = async (): Promise<CdpEvalResponse> => {
+      const params: Record<string, unknown> = {
+        expression,
+        awaitPromise: true,
+        returnByValue,
+      };
+      if (world === "ISOLATED") {
+        params.contextId = await this.getOrCreateIsolatedContext(tabId);
+      }
+      return this.sendCdp<CdpEvalResponse>(tabId, "Runtime.evaluate", params);
+    };
+
+    let res: CdpEvalResponse;
+    try {
+      res = await runOnce();
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (
+        world === "ISOLATED" &&
+        (msg.includes("cannot find context") ||
+          msg.includes("execution context was destroyed") ||
+          msg.includes("unique context"))
+      ) {
+        this.isolatedContexts.delete(tabId);
+        res = await runOnce();
+      } else {
+        throw err;
+      }
+    }
+
+    if (res.exceptionDetails) {
+      const desc =
+        res.exceptionDetails.exception?.description ||
+        (typeof res.exceptionDetails.exception?.value === "string"
+          ? res.exceptionDetails.exception.value
+          : undefined) ||
+        res.exceptionDetails.text ||
+        "Evaluation error";
+      throw new Error(desc);
+    }
+
+    if (!returnByValue) {
+      return (res.result ?? {}) as T;
+    }
+    return res.result?.value as T;
+  }
+
+  async evalFn<T, A extends unknown[]>(
+    tabId: number,
+    func: (...args: A) => T | Promise<T>,
+    args: A,
+    world: "ISOLATED" | "MAIN" = "ISOLATED",
+  ): Promise<T> {
+    const expression = `(${func.toString()})(...${JSON.stringify(args)})`;
+    return this.evalExpr<T>(tabId, expression, world, true);
   }
 }

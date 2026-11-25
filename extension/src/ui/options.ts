@@ -31,9 +31,15 @@ const ACTION_LABELS: Record<string, string> = {
   tabs_adopt: "接管当前标签页",
   tabs_group_close: "清理会话标签组",
   navigate: "访问目标网页",
+  back: "返回上一页",
+  forward: "前进下一页",
+  reload: "刷新当前页面",
   snapshot: "提取交互元素结构",
+  read: "提取页面正文内容",
   click: "点击页面元素",
   fill: "填写输入内容",
+  select: "选择下拉选项",
+  upload: "上传本地文件",
   press: "触发键盘按键",
   hover: "悬停页面元素",
   scroll: "滚动页面视图",
@@ -254,6 +260,12 @@ function formatActionName(action: string): string {
   return ACTION_LABELS[action] || action;
 }
 
+function formatDuration(ms?: number): string {
+  if (ms === undefined || Number.isNaN(ms)) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
 function renderFilteredLogs(): void {
   const filtered =
     logFilter === "all"
@@ -298,11 +310,21 @@ function renderFilteredLogs(): void {
     }
     main.append(title, sub);
 
+    const right = document.createElement("div");
+    right.className = "row-actions";
+    const durStr = formatDuration(item.durationMs);
+    if (durStr) {
+      const durEl = document.createElement("span");
+      durEl.className = "duration-tag tabular";
+      durEl.textContent = durStr;
+      right.appendChild(durEl);
+    }
     const pill = document.createElement("span");
     pill.className = item.ok ? "status-pill ok" : "status-pill bad";
     pill.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span class="status-label">${item.ok ? "完成" : "失败"}</span>`;
+    right.appendChild(pill);
 
-    row.append(main, pill);
+    row.append(main, right);
     logsList.appendChild(row);
   }
 }
@@ -448,7 +470,26 @@ formPair.addEventListener("submit", async (ev) => {
   await refreshAll();
 });
 
+let optUnpairArmed = false;
+let optUnpairTimer: ReturnType<typeof setTimeout> | undefined;
+
+function resetOptUnpairArm(): void {
+  optUnpairArmed = false;
+  clearTimeout(optUnpairTimer);
+  btnUnpair.classList.remove("is-arming");
+  btnUnpair.textContent = "解除配对";
+}
+
 btnUnpair.addEventListener("click", async () => {
+  if (!optUnpairArmed) {
+    optUnpairArmed = true;
+    btnUnpair.classList.add("is-arming");
+    btnUnpair.textContent = "确认解除？";
+    clearTimeout(optUnpairTimer);
+    optUnpairTimer = setTimeout(resetOptUnpairArm, 3000);
+    return;
+  }
+  resetOptUnpairArm();
   await sendRuntimeMessage({ type: "unpair" });
   showToast("已解除配对");
   await refreshAll();

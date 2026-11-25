@@ -192,9 +192,11 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
     if (msg.type === "cmd") {
       updateBadge(msg.method === "handoff" ? "wait" : "run");
       const nowTime = new Date().toTimeString().slice(0, 8);
+      const startedAt = Date.now();
       let hostLabel = "browser";
       try {
         const res = await dispatchAction(hub, msg.method, msg.params || {});
+        const durationMs = Date.now() - startedAt;
         const maybeUrl =
           (res as { url?: string })?.url ||
           (typeof msg.params?.url === "string" ? msg.params.url : "");
@@ -212,8 +214,10 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
           action: msg.method,
           host: hostLabel,
           ok: true,
+          durationMs,
         });
       } catch (err) {
+        const durationMs = Date.now() - startedAt;
         const reason = err instanceof Error ? err.message : String(err);
         sendFrame({ type: "cmd_result", id: msg.id, ok: false, error: reason });
         await appendActivityLog({
@@ -222,6 +226,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
           action: msg.method,
           host: hostLabel,
           ok: false,
+          durationMs,
           detail: reason,
         });
       } finally {
@@ -273,6 +278,21 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId !== undefined) {
     hub.handleDetached(source.tabId);
+  }
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (source.tabId !== undefined && method === "Page.frameNavigated") {
+    const frame = (params as { frame?: { parentId?: string } } | undefined)?.frame;
+    if (!frame?.parentId) {
+      hub.invalidateIsolatedContext(source.tabId);
+    }
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading") {
+    hub.invalidateIsolatedContext(tabId);
   }
 });
 

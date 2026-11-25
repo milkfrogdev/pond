@@ -64,20 +64,23 @@ let previewLogs: ActivityLogItem[] = [
     action: "Google Flow 出图并保存",
     host: "flow.google.com",
     ok: true,
+    durationMs: 4690,
   },
   {
     id: "log-b",
     time: "17:16:05",
-    action: "提取交互元素快照",
+    action: "提取交互元素结构",
     host: "flow.google.com",
     ok: true,
+    durationMs: 18,
   },
   {
     id: "log-c",
     time: "17:04:19",
-    action: "接入已打开标签页",
+    action: "接管当前标签页",
     host: "127.0.0.1:8080",
     ok: true,
+    durationMs: 34,
   },
 ];
 
@@ -146,6 +149,7 @@ export async function sendRuntimeMessage<T>(payload: Record<string, unknown>): P
   if (payload.type === "get_status") {
     return {
       ...PREVIEW_MOCK_STATUS,
+      connectionState: previewCreds ? "connected" : "disconnected",
       paired: Boolean(previewCreds),
       relayPort: previewSettings.relayPort,
     } as T;

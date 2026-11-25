@@ -33,7 +33,6 @@
     "storage",
     "alarms",
     "webNavigation",
-    "scripting",
     "notifications"
   ],
   "host_permissions": [

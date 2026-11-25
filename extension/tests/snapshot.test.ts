@@ -2,6 +2,22 @@
 import { describe, expect, it } from "vitest";
 import { collectSnapshotInPage } from "../src/background/snapshot";
 
+function stubRect(el: Element, rect: Partial<DOMRect>): void {
+  el.getBoundingClientRect = () =>
+    ({
+      width: 100,
+      height: 32,
+      top: 10,
+      left: 10,
+      right: 110,
+      bottom: 42,
+      x: 10,
+      y: 10,
+      toJSON: () => ({}),
+      ...rect,
+    }) as DOMRect;
+}
+
 describe("collectSnapshotInPage", () => {
   it("collects visible interactive elements, assigns @eN refs, and masks passwords", () => {
     document.body.innerHTML = `
@@ -11,13 +27,12 @@ describe("collectSnapshotInPage", () => {
       <button style="display: none">Hidden</button>
     `;
 
-    // JSDOM defaults getBoundingClientRect to 0x0, so stub visible bounding boxes
     for (const el of document.querySelectorAll("button, input")) {
       const style = (el as HTMLElement).style;
-      el.getBoundingClientRect = () =>
-        style.display === "none"
-          ? ({ width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 } as DOMRect)
-          : ({ width: 100, height: 32, top: 10, left: 10, right: 110, bottom: 42 } as DOMRect);
+      stubRect(
+        el,
+        style.display === "none" ? { width: 0, height: 0 } : { width: 100, height: 32 },
+      );
     }
 
     const snap = collectSnapshotInPage(50);
@@ -27,5 +42,30 @@ describe("collectSnapshotInPage", () => {
     expect(snap.lines[2]).toContain('@e3 input "Secret" [masked]');
     expect(snap.lines.join("\n")).not.toContain("supersecret");
     expect(snap.lines.join("\n")).not.toContain("Hidden");
+  });
+
+  it("pierces open Shadow DOM, improves icon link labels, and annotates selects", () => {
+    document.body.innerHTML = `
+      <a id="icon-link" href="https://example.com/guide"><svg><title>Docs Guide</title></svg></a>
+      <select aria-label="Region">
+        <option value="cn" selected>China</option>
+        <option value="us">United States</option>
+      </select>
+      <div id="shadow-host"></div>
+    `;
+
+    const host = document.getElementById("shadow-host")!;
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = `<button>Shadow Action</button>`;
+
+    stubRect(document.getElementById("icon-link")!, { top: 20, bottom: 50 });
+    stubRect(document.querySelector("select")!, { top: 60, bottom: 92 });
+    stubRect(root.querySelector("button")!, { top: 120, bottom: 152 });
+
+    const snap = collectSnapshotInPage({ maxElements: 50, viewportOnly: true });
+    expect(snap.elements).toHaveLength(3);
+    expect(snap.lines[0]).toContain('a "Docs Guide"');
+    expect(snap.lines[1]).toContain('select "Region" value="China" (2 options)');
+    expect(snap.lines[2]).toContain('button "Shadow Action"');
   });
 });

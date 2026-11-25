@@ -93,7 +93,66 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         max_elements: usize,
         #[arg(long)]
+        viewport_only: bool,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
         json: bool,
+    },
+    /// Extract readable text from main/article content of the page
+    Read {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value_t = 8000)]
+        max_chars: usize,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select an option inside a native <select> element by value or label
+    Select {
+        target: String,
+        value: String,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+    },
+    /// Attach local file(s) to an <input type="file"> element
+    Upload {
+        target: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+    },
+    /// Navigate back in session tab history
+    Back {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+    },
+    /// Navigate forward in session tab history
+    Forward {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+    },
+    /// Reload the active session tab
+    Reload {
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
     },
     /// Click an element (@eN, CSS selector, or text=...)
     Click {
@@ -477,6 +536,8 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
             session,
             tab,
             max_elements,
+            viewport_only,
+            scope,
             json,
         } => {
             let client = RelayClient::new(&paths, port)?;
@@ -484,7 +545,13 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
                 .call_cmd(
                     browser_id,
                     "snapshot",
-                    json!({ "session": session, "tab_id": tab, "max_elements": max_elements }),
+                    json!({
+                        "session": session,
+                        "tab_id": tab,
+                        "max_elements": max_elements,
+                        "viewport_only": viewport_only,
+                        "scope": scope
+                    }),
                     Some(30_000),
                 )
                 .await?;
@@ -502,6 +569,89 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
                     }
                 }
             }
+            Ok(0)
+        }
+        Commands::Read {
+            scope,
+            max_chars,
+            session,
+            tab,
+            json,
+        } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(
+                    browser_id,
+                    "read",
+                    json!({ "session": session, "tab_id": tab, "scope": scope, "max_chars": max_chars }),
+                    Some(20_000),
+                )
+                .await?;
+            if json {
+                print_result(&res, true);
+            } else if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
+                println!("{text}");
+            }
+            Ok(0)
+        }
+        Commands::Select {
+            target,
+            value,
+            session,
+            tab,
+        } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(
+                    browser_id,
+                    "select",
+                    json!({ "session": session, "tab_id": tab, "target": target, "value": value }),
+                    Some(20_000),
+                )
+                .await?;
+            print_result(&res, false);
+            Ok(0)
+        }
+        Commands::Upload {
+            target,
+            files,
+            session,
+            tab,
+        } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(
+                    browser_id,
+                    "upload",
+                    json!({ "session": session, "tab_id": tab, "target": target, "files": files }),
+                    Some(20_000),
+                )
+                .await?;
+            print_result(&res, false);
+            Ok(0)
+        }
+        Commands::Back { session, tab } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(browser_id, "back", json!({ "session": session, "tab_id": tab }), Some(25_000))
+                .await?;
+            print_result(&res, false);
+            Ok(0)
+        }
+        Commands::Forward { session, tab } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(browser_id, "forward", json!({ "session": session, "tab_id": tab }), Some(25_000))
+                .await?;
+            print_result(&res, false);
+            Ok(0)
+        }
+        Commands::Reload { force, session, tab } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(browser_id, "reload", json!({ "session": session, "tab_id": tab, "force": force }), Some(25_000))
+                .await?;
+            print_result(&res, false);
             Ok(0)
         }
         Commands::Click {

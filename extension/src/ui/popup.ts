@@ -18,10 +18,22 @@ const btnOptions = document.getElementById("btn-options") as HTMLButtonElement;
 const btnReconnect = document.getElementById("btn-reconnect") as HTMLButtonElement;
 const btnAdopt = document.getElementById("btn-adopt") as HTMLButtonElement;
 const btnUnpair = document.getElementById("btn-unpair") as HTMLButtonElement;
+const btnCopyPair = document.getElementById("btn-copy-pair") as HTMLButtonElement | null;
 
 const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
 const MOON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 const TAB_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>`;
+const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+let unpairArmTimer: ReturnType<typeof setTimeout> | undefined;
+let unpairArmed = false;
+
+function resetUnpairArm(): void {
+  unpairArmed = false;
+  clearTimeout(unpairArmTimer);
+  btnUnpair.classList.remove("is-arming");
+  btnUnpair.textContent = "解除配对";
+}
 
 function syncThemeIcon(effective: "light" | "dark"): void {
   const isDark = effective === "dark";
@@ -79,7 +91,11 @@ function renderStatus(status: PondRuntimeStatus): void {
     ico.innerHTML = TAB_SVG;
 
     const main = document.createElement("div");
-    main.className = "row-main";
+    main.className = "row-main clickable";
+    main.dataset.tip = "点击切换到该标签页";
+    main.onclick = async () => {
+      await sendRuntimeMessage({ type: "focus_tab", tabId: tab.tabId });
+    };
 
     const title = document.createElement("div");
     title.className = "row-title";
@@ -185,7 +201,32 @@ btnAdopt.addEventListener("click", async () => {
   await refresh();
 });
 
+btnCopyPair?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText("pond pair");
+    const orig = btnCopyPair.innerHTML;
+    btnCopyPair.classList.add("is-copied");
+    btnCopyPair.innerHTML = `${CHECK_SVG}<span>已复制</span>`;
+    showToast("已复制配对命令");
+    setTimeout(() => {
+      btnCopyPair.classList.remove("is-copied");
+      btnCopyPair.innerHTML = orig;
+    }, 1500);
+  } catch {
+    showToast("复制失败，请手动输入 pond pair", true);
+  }
+});
+
 btnUnpair.addEventListener("click", async () => {
+  if (!unpairArmed) {
+    unpairArmed = true;
+    btnUnpair.classList.add("is-arming");
+    btnUnpair.textContent = "确认解除？";
+    clearTimeout(unpairArmTimer);
+    unpairArmTimer = setTimeout(resetUnpairArm, 3000);
+    return;
+  }
+  resetUnpairArm();
   await sendRuntimeMessage({ type: "unpair" });
   showToast("已解除配对");
   await refresh();
@@ -197,6 +238,10 @@ async function boot(): Promise<void> {
   const effective = applyTheme(s.theme);
   syncThemeIcon(effective);
   await refresh();
+  const timer = setInterval(() => {
+    void refresh();
+  }, 2000);
+  window.addEventListener("unload", () => clearInterval(timer));
 }
 
 void boot();

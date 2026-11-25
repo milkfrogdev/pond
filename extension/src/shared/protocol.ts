@@ -32,6 +32,7 @@ export interface ActivityLogItem {
   action: string;
   host: string;
   ok: boolean;
+  durationMs?: number;
   detail?: string;
 }
 

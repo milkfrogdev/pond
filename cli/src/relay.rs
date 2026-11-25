@@ -41,7 +41,9 @@ struct PendingPair {
 }
 
 struct ConnectedBrowser {
+    conn_id: String,
     info: ConnectedBrowserInfo,
+    last_active_at: DateTime<Utc>,
     tx: mpsc::UnboundedSender<RelayToExt>,
 }
 
@@ -187,14 +189,20 @@ async fn handle_cmd(
 ) -> (StatusCode, Json<CommandResponse>) {
     let started = Instant::now();
     let (browser_id, tx) = {
-        let browsers = state.browsers.read().await;
-        let picked = match &req.browser_id {
-            Some(id) => browsers.get(id).map(|b| (id.clone(), b.tx.clone())),
+        let mut browsers = state.browsers.write().await;
+        let picked_id = match &req.browser_id {
+            Some(id) if browsers.contains_key(id) => Some(id.clone()),
+            Some(_) => None,
             None => browsers
                 .iter()
-                .next()
-                .map(|(id, b)| (id.clone(), b.tx.clone())),
+                .max_by_key(|(_, b)| b.last_active_at)
+                .map(|(id, _)| id.clone()),
         };
+        let picked = picked_id.and_then(|id| {
+            let b = browsers.get_mut(&id)?;
+            b.last_active_at = Utc::now();
+            Some((id, b.tx.clone()))
+        });
         match picked {
             Some(pair) => pair,
             None => {
@@ -302,6 +310,7 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
         }
     });
 
+    let conn_id = random_hex(8);
     let nonce = random_hex(24);
     let _ = out_tx.send(RelayToExt::Challenge {
         nonce: nonce.clone(),
@@ -309,7 +318,7 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
 
     let authed_browser_id = match tokio::time::timeout(
         Duration::from_secs(15),
-        authenticate_first_frame(&state, &nonce, &out_tx, &mut ws_rx),
+        authenticate_first_frame(&state, &conn_id, &nonce, &out_tx, &mut ws_rx),
     )
     .await
     {
@@ -352,12 +361,21 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
         }
     }
 
-    state.browsers.write().await.remove(&authed_browser_id);
+    {
+        let mut browsers = state.browsers.write().await;
+        if browsers
+            .get(&authed_browser_id)
+            .is_some_and(|b| b.conn_id == conn_id)
+        {
+            browsers.remove(&authed_browser_id);
+        }
+    }
     writer.abort();
 }
 
 async fn authenticate_first_frame(
     state: &SharedRelay,
+    conn_id: &str,
     nonce: &str,
     out_tx: &mpsc::UnboundedSender<RelayToExt>,
     ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
@@ -423,12 +441,14 @@ async fn authenticate_first_frame(
             state.browsers.write().await.insert(
                 browser_id.clone(),
                 ConnectedBrowser {
+                    conn_id: conn_id.to_string(),
                     info: ConnectedBrowserInfo {
                         browser_id: browser_id.clone(),
                         browser_name,
                         extension_version,
                         connected_at: now,
                     },
+                    last_active_at: now,
                     tx: out_tx.clone(),
                 },
             );
@@ -468,12 +488,14 @@ async fn authenticate_first_frame(
             state.browsers.write().await.insert(
                 browser_id.clone(),
                 ConnectedBrowser {
+                    conn_id: conn_id.to_string(),
                     info: ConnectedBrowserInfo {
                         browser_id: browser_id.clone(),
                         browser_name,
                         extension_version,
                         connected_at: now,
                     },
+                    last_active_at: now,
                     tx: out_tx.clone(),
                 },
             );
@@ -671,6 +693,95 @@ mod tests {
         );
 
         let _ = responder.await;
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn stale_disconnect_does_not_evict_reconnected_browser() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let base_http = format!("http://{addr}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let pair_resp: PairStartResponse = http
+            .post(format!("{base_http}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let (ws1, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx1, mut rx1) = ws1.split();
+        let _ = rx1.next().await.unwrap().unwrap();
+        tx1.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::PairRequest {
+                code: pair_resp.code,
+                browser_name: "Chrome".to_string(),
+                extension_version: "0.1.0".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let pair_ok_txt = rx1.next().await.unwrap().unwrap().into_text().unwrap();
+        let (browser_id, secret) = match serde_json::from_str::<RelayToExt>(&pair_ok_txt).unwrap() {
+            RelayToExt::PairOk {
+                browser_id,
+                shared_secret,
+            } => (browser_id, shared_secret),
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // Reconnect with same browser_id BEFORE dropping ws1
+        let (ws2, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx2, mut rx2) = ws2.split();
+        let chal2 = rx2.next().await.unwrap().unwrap().into_text().unwrap();
+        let nonce2 = match serde_json::from_str::<RelayToExt>(&chal2).unwrap() {
+            RelayToExt::Challenge { nonce } => nonce,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let sig = compute_hmac_hex(&secret, &nonce2).unwrap();
+        tx2.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::Auth {
+                browser_id: browser_id.clone(),
+                hmac: sig,
+                browser_name: "Chrome".to_string(),
+                extension_version: "0.1.0".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let auth_ok = rx2.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(serde_json::from_str::<RelayToExt>(&auth_ok).unwrap(), RelayToExt::AuthOk { .. }));
+
+        // Drop stale ws1 and verify ws2 remains registered
+        drop(tx1);
+        drop(rx1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let st: StatusResponse = http
+            .get(format!("{base_http}/api/status"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st.browsers.len(), 1);
+        assert_eq!(st.browsers[0].browser_id, browser_id);
+
+        drop(tx2);
+        drop(rx2);
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }
