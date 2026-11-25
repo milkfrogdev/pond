@@ -1,0 +1,19 @@
+{
+  "name": "pond-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "vite build",
+    "pack:store": "node scripts/pack-store.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.295",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  }
+}

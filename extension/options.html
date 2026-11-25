@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pond 控制台</title>
+    <link rel="stylesheet" href="/src/ui/styles.css" />
+  </head>
+  <body class="options-page">
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="sidebar-top">
+          <div class="sidebar-brand">
+            <span class="pond-mark" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 128 128" fill="none">
+                <rect width="128" height="128" rx="30" fill="#0f172a" />
+                <circle cx="64" cy="64" r="34" stroke="#10b981" stroke-width="11" />
+                <circle cx="64" cy="64" r="12" fill="#ecfdf5" />
+              </svg>
+            </span>
+            <span class="brand-name">Pond</span>
+          </div>
+
+          <nav class="nav-list" aria-label="主导航">
+            <button type="button" class="nav-item active" data-nav="connection">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+              <span>连接与配对</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="tabs">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M3 9h18" />
+              </svg>
+              <span>托管标签页</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="preferences">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14" />
+                <line x1="4" y1="10" x2="4" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12" y2="3" />
+                <line x1="20" y1="21" x2="20" y2="16" />
+                <line x1="20" y1="12" x2="20" y2="3" />
+                <line x1="1" y1="14" x2="7" y2="14" />
+                <line x1="9" y1="8" x2="15" y2="8" />
+                <line x1="17" y1="16" x2="23" y2="16" />
+              </svg>
+              <span>偏好设置</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="logs">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+              <span>活动记录</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-foot">
+          <div class="seg-group" style="width: 100%; justify-content: space-between;">
+            <button type="button" class="seg-btn" data-quick-theme="light">浅色</button>
+            <button type="button" class="seg-btn" data-quick-theme="dark">深色</button>
+            <button type="button" class="seg-btn" data-quick-theme="auto">自动</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-canvas">
+        <div class="page-head">
+          <h1 id="page-title" class="page-title">连接与配对</h1>
+          <span id="opt-conn-pill" class="status-pill muted">未连接</span>
+        </div>
+
+        <section id="panel-connection" class="panel-stack">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">本地中继与配对码</h2>
+              <button id="opt-btn-reconnect" type="button" class="btn btn-secondary btn-sm">测试重连</button>
+            </div>
+            <div class="card-body">
+              <div class="kv-grid">
+                <div>
+                  <div class="kv-label">配对状态</div>
+                  <div id="opt-pair-state" class="kv-value">未配对</div>
+                </div>
+                <div>
+                  <div class="kv-label">默认监听端口</div>
+                  <div id="opt-port-val" class="kv-value tabular">19816</div>
+                </div>
+              </div>
+              <form id="opt-form-pair" class="pair-form">
+                <input id="opt-input-code" type="text" class="field-input code-input" maxlength="9" placeholder="输入 pond pair 生成的配对码" autocomplete="off" />
+                <button type="submit" class="btn btn-primary">配对连接</button>
+                <button id="opt-btn-unpair" type="button" class="btn btn-danger hidden">解除配对</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">终端配对与安装命令</h2>
+            </div>
+            <div class="card-body panel-stack">
+              <div>
+                <div class="setting-label" style="margin-bottom: 6px;">生成配对码</div>
+                <div class="cmd-box">
+                  <span>pond pair</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-copy="pond pair">复制</button>
+                </div>
+              </div>
+              <div>
+                <div class="setting-label" style="margin-bottom: 6px;">接入 Antigravity 与 Codex 客户端</div>
+                <div class="cmd-box">
+                  <span>pond install --agent antigravity codex</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-copy="pond install --agent antigravity codex">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-tabs" class="panel-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">当前由 Pond 管理的标签页</h2>
+              <button id="opt-btn-refresh-tabs" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+            <div id="opt-tabs-list" class="row-list">
+              <div class="empty-line">当前没有正在执行的标签页</div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-preferences" class="panel-stack hidden">
+          <div class="card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">本地中继端口</div>
+                <div class="setting-desc">默认 19816，与客户端 pond 服务端口保持一致</div>
+              </div>
+              <div style="display: flex; gap: 8px; width: 200px;">
+                <input id="opt-input-port" type="number" min="1024" max="65535" class="field-input tabular" />
+                <button id="opt-btn-save-port" type="button" class="btn btn-primary">保存</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">界面外观</div>
+                <div class="setting-desc">默认跟随 Chrome 与系统深浅模式</div>
+              </div>
+              <div id="seg-theme" class="seg-group">
+                <button type="button" class="seg-btn" data-val="auto">跟随系统</button>
+                <button type="button" class="seg-btn" data-val="light">浅色</button>
+                <button type="button" class="seg-btn" data-val="dark">深色</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">标签组颜色</div>
+                <div class="setting-desc">代理新开后台标签页归组时使用的视觉色</div>
+              </div>
+              <div id="seg-group-color" class="seg-group">
+                <button type="button" class="seg-btn" data-val="green">墨绿</button>
+                <button type="button" class="seg-btn" data-val="blue">海蓝</button>
+                <button type="button" class="seg-btn" data-val="grey">石板灰</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">自动折叠标签组</div>
+                <div class="setting-desc">后台代理页面默认收起，不挤占个人标签栏</div>
+              </div>
+              <div id="seg-collapse" class="seg-group">
+                <button type="button" class="seg-btn" data-val="true">开启</button>
+                <button type="button" class="seg-btn" data-val="false">关闭</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">空闲标签自动回收</div>
+                <div class="setting-desc">代理打开的临时标签超时未使用自动关闭</div>
+              </div>
+              <div id="seg-idle" class="seg-group">
+                <button type="button" class="seg-btn" data-val="10">10 分钟</button>
+                <button type="button" class="seg-btn" data-val="30">30 分钟</button>
+                <button type="button" class="seg-btn" data-val="60">60 分钟</button>
+                <button type="button" class="seg-btn" data-val="0">不回收</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-logs" class="panel-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">近期操作流水</h2>
+              <button id="opt-btn-clear-logs" type="button" class="btn btn-secondary btn-sm">清空</button>
+            </div>
+            <div id="opt-logs-list" class="row-list">
+              <div class="empty-line">暂无操作记录</div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/ui/options.ts"></script>
+  </body>
+</html>

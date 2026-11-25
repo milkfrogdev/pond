@@ -1,0 +1,677 @@
+use axum::{
+    body::Body,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{header, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
+
+use crate::config::{
+    constant_time_eq, load_or_create_relay_token, random_hex, verify_hmac_hex, PairedBrowser,
+    PairedStore, PondPaths, PublicPairedBrowser,
+};
+use crate::protocol::{
+    generate_pairing_code, normalize_pairing_code, ActivityEntry, CommandRequest, CommandResponse,
+    ConnectedBrowserInfo, ExtToRelay, PairListResponse, PairRevokeRequest, PairStartResponse,
+    RelayToExt, StatusResponse,
+};
+
+const MAX_PAIR_ATTEMPTS: u32 = 5;
+const PAIR_TTL_SECS: i64 = 600;
+const ACTIVITY_CAP: usize = 100;
+
+struct PendingPair {
+    code: String,
+    expires_at: DateTime<Utc>,
+    failed_attempts: u32,
+}
+
+struct ConnectedBrowser {
+    info: ConnectedBrowserInfo,
+    tx: mpsc::UnboundedSender<RelayToExt>,
+}
+
+type SharedRelay = Arc<RelayInnerState>;
+
+struct RelayInnerState {
+    relay_token: String,
+    paths: PondPaths,
+    port: RwLock<u16>,
+    pending_pair: RwLock<Option<PendingPair>>,
+    browsers: RwLock<HashMap<String, ConnectedBrowser>>,
+    pending_cmds: RwLock<HashMap<String, oneshot::Sender<CommandResponse>>>,
+    activity_log: RwLock<VecDeque<ActivityEntry>>,
+    shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
+}
+
+impl RelayInnerState {
+    async fn push_activity(&self, entry: ActivityEntry) {
+        let mut log = self.activity_log.write().await;
+        if log.len() >= ACTIVITY_CAP {
+            log.pop_front();
+        }
+        log.push_back(entry);
+    }
+}
+
+fn build_router(state: SharedRelay) -> Router {
+    let api = Router::new()
+        .route("/status", get(handle_status))
+        .route("/logs", get(handle_logs))
+        .route("/pair/start", post(handle_pair_start))
+        .route("/pair/list", get(handle_pair_list))
+        .route("/pair/revoke", post(handle_pair_revoke))
+        .route("/cmd", post(handle_cmd))
+        .route("/shutdown", post(handle_shutdown))
+        .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
+
+    Router::new()
+        .route("/ws", get(handle_ws_upgrade))
+        .nest("/api", api)
+        .with_state(state)
+}
+
+async fn api_auth_guard(
+    State(state): State<SharedRelay>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "Cross-origin requests are not allowed").into_response();
+    }
+
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let provided = auth.strip_prefix("Bearer ").unwrap_or("");
+    if !constant_time_eq(state.relay_token.as_bytes(), provided.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "Invalid or missing bearer token").into_response();
+    }
+
+    next.run(req).await
+}
+
+async fn handle_status(State(state): State<SharedRelay>) -> Json<StatusResponse> {
+    let port = *state.port.read().await;
+    let browsers_map = state.browsers.read().await;
+    let browsers = browsers_map.values().map(|b| b.info.clone()).collect();
+
+    let mut pending = state.pending_pair.write().await;
+    if let Some(p) = pending.as_ref() {
+        if Utc::now() > p.expires_at {
+            *pending = None;
+        }
+    }
+    let pending_pair = pending.is_some();
+
+    Json(StatusResponse {
+        relay_running: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        port,
+        browsers,
+        pending_pair,
+    })
+}
+
+async fn handle_logs(State(state): State<SharedRelay>) -> Json<Vec<ActivityEntry>> {
+    let log = state.activity_log.read().await;
+    Json(log.iter().cloned().collect())
+}
+
+async fn handle_pair_start(State(state): State<SharedRelay>) -> Json<PairStartResponse> {
+    let code = generate_pairing_code();
+    let expires_at = Utc::now() + ChronoDuration::seconds(PAIR_TTL_SECS);
+    *state.pending_pair.write().await = Some(PendingPair {
+        code: code.clone(),
+        expires_at,
+        failed_attempts: 0,
+    });
+    Json(PairStartResponse {
+        code,
+        expires_in_secs: PAIR_TTL_SECS as u64,
+    })
+}
+
+async fn handle_pair_list(
+    State(state): State<SharedRelay>,
+) -> Result<Json<PairListResponse>, (StatusCode, String)> {
+    let store = PairedStore::load(&state.paths.paired_browsers_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let browsers = store.browsers.values().map(PublicPairedBrowser::from).collect();
+    Ok(Json(PairListResponse { browsers }))
+}
+
+async fn handle_pair_revoke(
+    State(state): State<SharedRelay>,
+    Json(req): Json<PairRevokeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut store = PairedStore::load(&state.paths.paired_browsers_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let removed = store.revoke(&req.browser_id);
+    if removed {
+        store
+            .save(&state.paths.paired_browsers_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    let mut browsers = state.browsers.write().await;
+    browsers.remove(&req.browser_id);
+    Ok(Json(serde_json::json!({ "revoked": removed })))
+}
+
+async fn handle_shutdown(State(state): State<SharedRelay>) -> Json<serde_json::Value> {
+    if let Some(tx) = state.shutdown_tx.write().await.take() {
+        let _ = tx.send(());
+    }
+    Json(serde_json::json!({ "stopping": true }))
+}
+
+async fn handle_cmd(
+    State(state): State<SharedRelay>,
+    Json(req): Json<CommandRequest>,
+) -> (StatusCode, Json<CommandResponse>) {
+    let started = Instant::now();
+    let (browser_id, tx) = {
+        let browsers = state.browsers.read().await;
+        let picked = match &req.browser_id {
+            Some(id) => browsers.get(id).map(|b| (id.clone(), b.tx.clone())),
+            None => browsers
+                .iter()
+                .next()
+                .map(|(id, b)| (id.clone(), b.tx.clone())),
+        };
+        match picked {
+            Some(pair) => pair,
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(CommandResponse {
+                        ok: false,
+                        result: None,
+                        error: Some(
+                            "No Pond browser extension is connected. Open Chrome/Edge with Pond extension enabled and paired."
+                                .to_string(),
+                        ),
+                    }),
+                )
+            }
+        }
+    };
+
+    let cmd_id = random_hex(12);
+    let (resp_tx, resp_rx) = oneshot::channel();
+    state
+        .pending_cmds
+        .write()
+        .await
+        .insert(cmd_id.clone(), resp_tx);
+
+    if tx
+        .send(RelayToExt::Cmd {
+            id: cmd_id.clone(),
+            method: req.method.clone(),
+            params: req.params,
+        })
+        .is_err()
+    {
+        state.pending_cmds.write().await.remove(&cmd_id);
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(CommandResponse {
+                ok: false,
+                result: None,
+                error: Some("Failed to deliver command to browser extension".to_string()),
+            }),
+        );
+    }
+
+    let timeout_ms = req.timeout_ms.unwrap_or(60_000).clamp(500, 600_000);
+    let outcome = match tokio::time::timeout(Duration::from_millis(timeout_ms), resp_rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => CommandResponse {
+            ok: false,
+            result: None,
+            error: Some("Browser extension disconnected while executing command".to_string()),
+        },
+        Err(_) => {
+            state.pending_cmds.write().await.remove(&cmd_id);
+            CommandResponse {
+                ok: false,
+                result: None,
+                error: Some(format!("Command '{}' timed out after {} ms", req.method, timeout_ms)),
+            }
+        }
+    };
+
+    state
+        .push_activity(ActivityEntry {
+            time: Local::now().format("%H:%M:%S").to_string(),
+            method: req.method,
+            browser_id,
+            ok: outcome.ok,
+            duration_ms: started.elapsed().as_millis() as u64,
+            detail: outcome.error.clone(),
+        })
+        .await;
+
+    (StatusCode::OK, Json(outcome))
+}
+
+async fn handle_ws_upgrade(
+    State(state): State<SharedRelay>,
+    req_headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(origin) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let lower = origin.to_ascii_lowercase();
+        if !lower.starts_with("chrome-extension://") && !lower.starts_with("extension://") {
+            return (StatusCode::FORBIDDEN, "Origin not permitted for relay WebSocket").into_response();
+        }
+    }
+
+    ws.on_upgrade(move |socket| handle_ws_connection(state, socket))
+}
+
+async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayToExt>();
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let Ok(text) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let nonce = random_hex(24);
+    let _ = out_tx.send(RelayToExt::Challenge {
+        nonce: nonce.clone(),
+    });
+
+    let authed_browser_id = match tokio::time::timeout(
+        Duration::from_secs(15),
+        authenticate_first_frame(&state, &nonce, &out_tx, &mut ws_rx),
+    )
+    .await
+    {
+        Ok(Some(id)) => id,
+        _ => {
+            writer.abort();
+            return;
+        }
+    };
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if out_tx.send(RelayToExt::Ping { ts: Utc::now().timestamp_millis() }).is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(parsed) = serde_json::from_str::<ExtToRelay>(&txt) {
+                            match parsed {
+                                ExtToRelay::CmdResult { id, ok, result, error } => {
+                                    if let Some(waiter) = state.pending_cmds.write().await.remove(&id) {
+                                        let _ = waiter.send(CommandResponse { ok, result, error });
+                                    }
+                                }
+                                ExtToRelay::Pong { .. } => {}
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    state.browsers.write().await.remove(&authed_browser_id);
+    writer.abort();
+}
+
+async fn authenticate_first_frame(
+    state: &SharedRelay,
+    nonce: &str,
+    out_tx: &mpsc::UnboundedSender<RelayToExt>,
+    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Option<String> {
+    let Some(Ok(Message::Text(txt))) = ws_rx.next().await else {
+        return None;
+    };
+    let parsed = serde_json::from_str::<ExtToRelay>(&txt).ok()?;
+
+    match parsed {
+        ExtToRelay::PairRequest {
+            code,
+            browser_name,
+            extension_version,
+        } => {
+            let clean_code = normalize_pairing_code(&code);
+            let mut pending_guard = state.pending_pair.write().await;
+            let Some(pending) = pending_guard.as_mut() else {
+                let _ = out_tx.send(RelayToExt::PairErr {
+                    reason: "No active pairing request. Run `pond pair` first.".to_string(),
+                });
+                return None;
+            };
+            if Utc::now() > pending.expires_at {
+                *pending_guard = None;
+                let _ = out_tx.send(RelayToExt::PairErr {
+                    reason: "Pairing code expired. Run `pond pair` again.".to_string(),
+                });
+                return None;
+            }
+            let expected = normalize_pairing_code(&pending.code);
+            if !constant_time_eq(expected.as_bytes(), clean_code.as_bytes()) {
+                pending.failed_attempts += 1;
+                if pending.failed_attempts >= MAX_PAIR_ATTEMPTS {
+                    *pending_guard = None;
+                }
+                let _ = out_tx.send(RelayToExt::PairErr {
+                    reason: "Invalid pairing code".to_string(),
+                });
+                return None;
+            }
+            *pending_guard = None;
+            drop(pending_guard);
+
+            let browser_id = format!("br-{}", &random_hex(6));
+            let shared_secret = random_hex(32);
+            let now = Utc::now();
+            let mut store = PairedStore::load(&state.paths.paired_browsers_path).unwrap_or_default();
+            store.upsert(PairedBrowser {
+                browser_id: browser_id.clone(),
+                browser_name: browser_name.clone(),
+                shared_secret: shared_secret.clone(),
+                paired_at: now,
+                last_seen_at: now,
+                extension_version: extension_version.clone(),
+            });
+            let _ = store.save(&state.paths.paired_browsers_path);
+
+            let _ = out_tx.send(RelayToExt::PairOk {
+                browser_id: browser_id.clone(),
+                shared_secret,
+            });
+            state.browsers.write().await.insert(
+                browser_id.clone(),
+                ConnectedBrowser {
+                    info: ConnectedBrowserInfo {
+                        browser_id: browser_id.clone(),
+                        browser_name,
+                        extension_version,
+                        connected_at: now,
+                    },
+                    tx: out_tx.clone(),
+                },
+            );
+            Some(browser_id)
+        }
+        ExtToRelay::Auth {
+            browser_id,
+            hmac,
+            browser_name,
+            extension_version,
+        } => {
+            let mut store = PairedStore::load(&state.paths.paired_browsers_path).ok()?;
+            let record = match store.browsers.get_mut(&browser_id) {
+                Some(rec) => rec,
+                None => {
+                    let _ = out_tx.send(RelayToExt::AuthErr {
+                        reason: "Browser is not paired".to_string(),
+                    });
+                    return None;
+                }
+            };
+            if !verify_hmac_hex(&record.shared_secret, nonce, &hmac) {
+                let _ = out_tx.send(RelayToExt::AuthErr {
+                    reason: "HMAC signature mismatch".to_string(),
+                });
+                return None;
+            }
+            let now = Utc::now();
+            record.last_seen_at = now;
+            record.browser_name = browser_name.clone();
+            record.extension_version = extension_version.clone();
+            let _ = store.save(&state.paths.paired_browsers_path);
+
+            let _ = out_tx.send(RelayToExt::AuthOk {
+                browser_id: browser_id.clone(),
+            });
+            state.browsers.write().await.insert(
+                browser_id.clone(),
+                ConnectedBrowser {
+                    info: ConnectedBrowserInfo {
+                        browser_id: browser_id.clone(),
+                        browser_name,
+                        extension_version,
+                        connected_at: now,
+                    },
+                    tx: out_tx.clone(),
+                },
+            );
+            Some(browser_id)
+        }
+        _ => None,
+    }
+}
+
+pub async fn start_relay_server(
+    paths: PondPaths,
+    port: u16,
+) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), String> {
+    let relay_token = load_or_create_relay_token(&paths).map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (ext_shutdown_tx, mut ext_shutdown_rx) = oneshot::channel();
+
+    let state = Arc::new(RelayInnerState {
+        relay_token,
+        paths,
+        port: RwLock::new(addr.port()),
+        pending_pair: RwLock::new(None),
+        browsers: RwLock::new(HashMap::new()),
+        pending_cmds: RwLock::new(HashMap::new()),
+        activity_log: RwLock::new(VecDeque::with_capacity(ACTIVITY_CAP)),
+        shutdown_tx: RwLock::new(Some(ext_shutdown_tx)),
+    });
+
+    let app = build_router(state);
+    let handle = tokio::spawn(async move {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_rx => {}
+                _ = &mut ext_shutdown_rx => {}
+            }
+        });
+        let _ = server.await;
+    });
+
+    Ok((addr, shutdown_tx, handle))
+}
+
+pub async fn run_serve(paths: PondPaths, port: u16) -> Result<(), String> {
+    let (addr, shutdown_tx, handle) = start_relay_server(paths, port).await?;
+    eprintln!("Pond relay listening on http://{addr}");
+    tokio::select! {
+        _ = handle => {}
+        _ = tokio::signal::ctrl_c() => {
+            let _ = shutdown_tx.send(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::compute_hmac_hex;
+    use futures_util::{SinkExt, StreamExt};
+    use tempfile::TempDir;
+    use tokio_tungstenite::connect_async;
+
+    #[tokio::test]
+    async fn relay_pair_auth_cmd_and_security_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let base_http = format!("http://{addr}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Unauthorized without bearer token
+        let unauth = http.get(format!("{base_http}/api/status")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Rejects Origin header (CSRF guard)
+        let csrf = http
+            .get(format!("{base_http}/api/status"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        // 3. Start pairing
+        let pair_resp: PairStartResponse = http
+            .post(format!("{base_http}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 4. Connect WS and pair
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let chal = ws_rx.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(serde_json::from_str::<RelayToExt>(&chal).unwrap(), RelayToExt::Challenge { .. }));
+
+        let pair_req = ExtToRelay::PairRequest {
+            code: pair_resp.code.clone(),
+            browser_name: "Test Chrome".to_string(),
+            extension_version: "0.1.0".to_string(),
+        };
+        ws_tx
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&pair_req).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+
+        let pair_ok_txt = ws_rx.next().await.unwrap().unwrap().into_text().unwrap();
+        let (browser_id, shared_secret) = match serde_json::from_str::<RelayToExt>(&pair_ok_txt).unwrap() {
+            RelayToExt::PairOk {
+                browser_id,
+                shared_secret,
+            } => (browser_id, shared_secret),
+            other => panic!("expected PairOk, got {other:?}"),
+        };
+        drop(ws_tx);
+        drop(ws_rx);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 5. Reconnect with HMAC auth
+        let (ws2, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut ws2_tx, mut ws2_rx) = ws2.split();
+        let chal2_txt = ws2_rx.next().await.unwrap().unwrap().into_text().unwrap();
+        let nonce2 = match serde_json::from_str::<RelayToExt>(&chal2_txt).unwrap() {
+            RelayToExt::Challenge { nonce } => nonce,
+            other => panic!("expected Challenge, got {other:?}"),
+        };
+        let sig = compute_hmac_hex(&shared_secret, &nonce2).unwrap();
+        ws2_tx
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&ExtToRelay::Auth {
+                    browser_id: browser_id.clone(),
+                    hmac: sig,
+                    browser_name: "Test Chrome".to_string(),
+                    extension_version: "0.1.0".to_string(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let auth_ok = ws2_rx.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(serde_json::from_str::<RelayToExt>(&auth_ok).unwrap(), RelayToExt::AuthOk { .. }));
+
+        // 6. Send HTTP /api/cmd and answer via WS
+        let responder = tokio::spawn(async move {
+            let cmd_txt = ws2_rx.next().await.unwrap().unwrap().into_text().unwrap();
+            if let RelayToExt::Cmd { id, method, .. } = serde_json::from_str::<RelayToExt>(&cmd_txt).unwrap() {
+                assert_eq!(method, "snapshot");
+                let res = ExtToRelay::CmdResult {
+                    id,
+                    ok: true,
+                    result: Some(serde_json::json!({ "lines": ["@e1 button \"Go\""] })),
+                    error: None,
+                };
+                ws2_tx
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::to_string(&res).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let cmd_resp: CommandResponse = http
+            .post(format!("{base_http}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: None,
+                method: "snapshot".to_string(),
+                params: serde_json::json!({}),
+                timeout_ms: Some(5000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(cmd_resp.ok);
+        assert_eq!(
+            cmd_resp.result.unwrap()["lines"][0],
+            serde_json::json!("@e1 button \"Go\"")
+        );
+
+        let _ = responder.await;
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+}
