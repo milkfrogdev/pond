@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::client::RelayClient;
-use crate::config::{load_default_flow_project, save_default_flow_project, PondPaths};
+use crate::config::{load_default_flow_project, save_default_flow_project, PairedStore, PondPaths};
 
 pub const FLOW_URL: &str = "https://flow.google.com";
 pub const FLOW_SESSION: &str = "pond-flow";
@@ -236,12 +236,38 @@ async fn click_flow(
     Ok(())
 }
 
+async fn ensure_connected_browser(
+    client: &RelayClient,
+    paths: &PondPaths,
+) -> Result<crate::protocol::StatusResponse, String> {
+    let mut st = client.ensure_relay_running().await?;
+    if !st.browsers.is_empty() {
+        return Ok(st);
+    }
+    let has_paired = PairedStore::load(&paths.paired_browsers_path)
+        .map(|s| !s.browsers.is_empty())
+        .unwrap_or(false);
+    if has_paired {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if let Ok(next) = client.status().await {
+                if !next.browsers.is_empty() {
+                    return Ok(next);
+                }
+                st = next;
+            }
+        }
+    }
+    Ok(st)
+}
+
 pub async fn run_status(
     client: &RelayClient,
     paths: &PondPaths,
     browser_id: Option<&str>,
 ) -> Result<Value, String> {
-    let st = client.ensure_relay_running().await?;
+    let st = ensure_connected_browser(client, paths).await?;
     if st.browsers.is_empty() {
         return Err("No Pond browser extension connected. Pair your Chrome/Edge extension first.".to_string());
     }
@@ -299,7 +325,7 @@ pub async fn run_generate(
     let started = Instant::now();
     let bid = opts.browser_id.as_deref();
 
-    let st = client.ensure_relay_running().await?;
+    let st = ensure_connected_browser(client, paths).await?;
     if st.browsers.is_empty() {
         return Err("No Pond browser extension connected. Open Chrome/Edge with Pond paired first.".to_string());
     }
@@ -364,11 +390,11 @@ pub async fn run_generate(
         let _ = wait_for_flow(
             client,
             bid,
-            "button[aria-label=\"Flow Agent\"], button, a[href*=\"accounts\"]",
-            15_000,
+            "button[aria-label=\"Flow Agent\"], button:has-text(\"New project\"), a[href*=\"accounts\"], button:has-text(\"Create with Flow\"), button:has-text(\"使用 Google Flow 创建\")",
+            20_000,
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
     }
 
     // 2. Auth check
@@ -389,11 +415,24 @@ pub async fn run_generate(
         return Err(format!("AUTH_REQUIRED: Not signed in to Google Flow ({cur_url})"));
     }
 
-    // 3. Create project if still on homepage
+    // 3. Create project if still on homepage (retry click once if SPA swallows initial click)
     let mut project_url = cur_url.to_string();
     if !lower_url.contains("/project/") {
         click_flow(client, bid, "button:has-text(\"New project\")", 15_000).await?;
-        wait_for_flow(client, bid, "button[aria-label=\"Flow Agent\"]", 20_000).await?;
+        if wait_for_flow(client, bid, "button[aria-label=\"Flow Agent\"]", 15_000)
+            .await
+            .is_err()
+        {
+            let maybe_url = eval_in_flow(client, bid, "location.href", false)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if !maybe_url.to_ascii_lowercase().contains("/project/") {
+                let _ = click_flow(client, bid, "button:has-text(\"New project\")", 10_000).await;
+            }
+            wait_for_flow(client, bid, "button[aria-label=\"Flow Agent\"]", 25_000).await?;
+        }
         project_url = eval_in_flow(client, bid, "location.href", false)
             .await?
             .as_str()
@@ -494,6 +533,26 @@ pub async fn run_generate(
     }
 
     // 6. Snapshot existing rendered image tile URLs before submitting
+    if !warm_hit && desired_project.is_some() {
+        let tile_wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < tile_wait_deadline {
+            let ready = eval_in_flow(
+                client,
+                bid,
+                "Boolean(document.querySelector('flow-image-tile img[src*=\"/asb/\"]')?.naturalWidth >= 256 || (document.body?.innerText || '').includes('Start creating or drop media'))",
+                false,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     let before_srcs: Vec<String> = serde_json::from_value(
         eval_in_flow(
             client,
@@ -574,9 +633,9 @@ pub async fn run_generate(
 
     // 9. Capture each tile via page-world Blob interceptor and return cleanly to /project/
     let capture_timeout_ms = if opts.quality.eq_ignore_ascii_case("2k") {
-        90_000u64
+        180_000u64
     } else {
-        30_000u64
+        120_000u64
     };
     let mut outputs = Vec::new();
     for (idx, src) in new_srcs.iter().enumerate() {

@@ -29,15 +29,55 @@ function resolveTargetInPage(target: string, requireEnabled = false): BoxResult 
   const matchVisible = (el: Element | null): Element | null => {
     if (!el) return null;
     const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      Number(style.opacity || "1") <= 0.05
+    ) {
       return null;
     }
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? el : null;
   };
 
+  const splitSelectors = (sel: string): string[] => {
+    const out: string[] = [];
+    let cur = "";
+    let depth = 0;
+    let quote: string | null = null;
+    for (let i = 0; i < sel.length; i += 1) {
+      const ch = sel[i];
+      if (quote) {
+        cur += ch;
+        if (ch === "\\" && i + 1 < sel.length) {
+          cur += sel[++i];
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        cur += ch;
+      } else if (ch === "(" || ch === "[") {
+        depth += 1;
+        cur += ch;
+      } else if (ch === ")" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+        cur += ch;
+      } else if (ch === "," && depth === 0) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+
   const findByComplexSelector = (sel: string): Element | null => {
-    const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+    const parts = splitSelectors(sel);
     for (const part of parts) {
       const hasTextMatch = part.match(/^(.*):has-text\((["'])(.*?)\2\)$/);
       if (hasTextMatch) {
@@ -239,6 +279,46 @@ async function execInTab<T, A extends unknown[]>(
   return results[0]?.result as T;
 }
 
+async function resolveStableTargetInTab(
+  tabId: number,
+  target: string,
+  requireEnabled: boolean,
+  timeoutMs: number,
+): Promise<BoxResult> {
+  const deadline = Date.now() + timeoutMs;
+  let lastBox: BoxResult = { found: false };
+  while (Date.now() < deadline) {
+    try {
+      const box = await execInTab(tabId, resolveTargetInPage, [target, requireEnabled]);
+      lastBox = box;
+      if (
+        box.found &&
+        (!requireEnabled || !box.disabled) &&
+        box.x !== undefined &&
+        box.y !== undefined
+      ) {
+        await new Promise((r) => setTimeout(r, 60));
+        const next = await execInTab(tabId, resolveTargetInPage, [target, requireEnabled]);
+        lastBox = next;
+        if (
+          next.found &&
+          (!requireEnabled || !next.disabled) &&
+          next.x !== undefined &&
+          next.y !== undefined &&
+          Math.abs(next.x - box.x) <= 2 &&
+          Math.abs(next.y - box.y) <= 2
+        ) {
+          return next;
+        }
+      }
+    } catch {
+      // Retry while page or frame navigates
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return lastBox;
+}
+
 export async function dispatchAction(
   hub: DebuggerHub,
   method: string,
@@ -315,17 +395,7 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const force = Boolean(params.force);
-      const deadline = Date.now() + timeoutMs;
-      let box: BoxResult = { found: false };
-      while (Date.now() < deadline) {
-        try {
-          box = await execInTab(tabId, resolveTargetInPage, [target, !force]);
-          if (box.found && (!box.disabled || force)) break;
-        } catch {
-          // Retry while page or frame navigates
-        }
-        await new Promise((r) => setTimeout(r, 150));
-      }
+      const box = await resolveStableTargetInTab(tabId, target, !force, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
         throw new Error(box.reason || `Cannot click target: ${target}`);
       }
@@ -333,20 +403,26 @@ export async function dispatchAction(
         type: "mouseMoved",
         x: box.x,
         y: box.y,
+        buttons: 0,
+        pointerType: "mouse",
       });
       await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: box.x,
         y: box.y,
         button: "left",
+        buttons: 1,
         clickCount: 1,
+        pointerType: "mouse",
       });
       await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
         type: "mouseReleased",
         x: box.x,
         y: box.y,
         button: "left",
+        buttons: 0,
         clickCount: 1,
+        pointerType: "mouse",
       });
       return { clicked: target, x: Math.round(box.x), y: Math.round(box.y) };
     }
@@ -355,17 +431,7 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const value = String(params.value ?? "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
-      const deadline = Date.now() + timeoutMs;
-      let box: BoxResult = { found: false };
-      while (Date.now() < deadline) {
-        try {
-          box = await execInTab(tabId, resolveTargetInPage, [target, false]);
-          if (box.found) break;
-        } catch {
-          // Retry while page or frame navigates
-        }
-        await new Promise((r) => setTimeout(r, 150));
-      }
+      const box = await resolveStableTargetInTab(tabId, target, false, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot fill target: ${target}`);
       }
@@ -374,14 +440,18 @@ export async function dispatchAction(
         x: box.x,
         y: box.y,
         button: "left",
+        buttons: 1,
         clickCount: 1,
+        pointerType: "mouse",
       });
       await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
         type: "mouseReleased",
         x: box.x,
         y: box.y,
         button: "left",
+        buttons: 0,
         clickCount: 1,
+        pointerType: "mouse",
       });
       // Select all existing text (Ctrl+A) and delete before inserting text
       await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
@@ -441,7 +511,8 @@ export async function dispatchAction(
     case "hover": {
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
-      const box = await execInTab(tabId, resolveTargetInPage, [target, false]);
+      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 5_000;
+      const box = await resolveStableTargetInTab(tabId, target, false, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot hover target: ${target}`);
       }
@@ -449,6 +520,8 @@ export async function dispatchAction(
         type: "mouseMoved",
         x: box.x,
         y: box.y,
+        buttons: 0,
+        pointerType: "mouse",
       });
       return { hovered: target };
     }
