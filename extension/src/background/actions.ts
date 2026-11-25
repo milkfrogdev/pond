@@ -276,13 +276,30 @@ export async function dispatchAction(
       if (!url || !isUrlAllowed(url)) {
         throw new Error(`Invalid or blocked URL: ${url}`);
       }
-      const tabId = await resolveTabId(hub, params, true);
+      const explicitTab = typeof params.tab_id === "number" ? params.tab_id : undefined;
+      const session = typeof params.session === "string" && params.session ? params.session : "default";
+      const existingTab = explicitTab ?? hub.getTabIdForSession(session);
+      const tabId = existingTab !== undefined ? await resolveTabId(hub, params, false) : await hub.ensureSessionTab(session, url);
       await hub.sendCdp(tabId, "Page.enable");
-      await hub.sendCdp(tabId, "Page.navigate", { url });
+      if (existingTab !== undefined) {
+        await hub.sendCdp(tabId, "Page.navigate", { url });
+      }
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
-        const ready = await execInTab(tabId, () => document.readyState, []);
-        if (ready === "interactive" || ready === "complete") break;
+        try {
+          const info = await chrome.tabs.get(tabId);
+          if (info.url && !info.url.startsWith("about:blank")) {
+            if (info.status === "complete") break;
+            const evalRes = (await hub.sendCdp(tabId, "Runtime.evaluate", {
+              expression: "document.readyState",
+              returnByValue: true,
+            })) as { result?: { value?: string } } | undefined;
+            const ready = evalRes?.result?.value;
+            if (ready === "interactive" || ready === "complete") break;
+          }
+        } catch {
+          // Retry while tab leaves about:blank or navigates
+        }
         await new Promise((r) => setTimeout(r, 150));
       }
       const info = await chrome.tabs.get(tabId);
@@ -301,8 +318,12 @@ export async function dispatchAction(
       const deadline = Date.now() + timeoutMs;
       let box: BoxResult = { found: false };
       while (Date.now() < deadline) {
-        box = await execInTab(tabId, resolveTargetInPage, [target, !force]);
-        if (box.found && (!box.disabled || force)) break;
+        try {
+          box = await execInTab(tabId, resolveTargetInPage, [target, !force]);
+          if (box.found && (!box.disabled || force)) break;
+        } catch {
+          // Retry while page or frame navigates
+        }
         await new Promise((r) => setTimeout(r, 150));
       }
       if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
@@ -337,8 +358,12 @@ export async function dispatchAction(
       const deadline = Date.now() + timeoutMs;
       let box: BoxResult = { found: false };
       while (Date.now() < deadline) {
-        box = await execInTab(tabId, resolveTargetInPage, [target, false]);
-        if (box.found) break;
+        try {
+          box = await execInTab(tabId, resolveTargetInPage, [target, false]);
+          if (box.found) break;
+        } catch {
+          // Retry while page or frame navigates
+        }
         await new Promise((r) => setTimeout(r, 150));
       }
       if (!box.found || box.x === undefined || box.y === undefined) {
@@ -439,8 +464,12 @@ export async function dispatchAction(
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 15_000;
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        const box = await execInTab(tabId, resolveTargetInPage, [target, false]);
-        if (box.found) return { visible: true, target };
+        try {
+          const box = await execInTab(tabId, resolveTargetInPage, [target, false]);
+          if (box.found) return { visible: true, target };
+        } catch {
+          // Retry while page or frame navigates
+        }
         await new Promise((r) => setTimeout(r, 200));
       }
       throw new Error(`Timed out after ${timeoutMs}ms waiting for ${target}`);
@@ -484,8 +513,12 @@ export async function dispatchAction(
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 30_000;
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        const res = await execInTab(tabId, readCapturedBlobInPage, [], "MAIN");
-        if (res?.ready) return res;
+        try {
+          const res = await execInTab(tabId, readCapturedBlobInPage, [], "MAIN");
+          if (res?.ready) return res;
+        } catch {
+          // Retry while page or frame navigates
+        }
         await new Promise((r) => setTimeout(r, 150));
       }
       throw new Error(`Timed out after ${timeoutMs}ms waiting for Blob download capture`);
