@@ -60,6 +60,7 @@ export class DebuggerHub {
   private sessionTabId = new Map<string, number>();
   private groupIdsByWindow = new Map<number, number>();
   private isolatedContexts = new Map<number, IsolatedWorldEntry>();
+  private warmedTabs = new Set<number>();
   private settings: PondSettings;
   private hydratePromise: Promise<void> | null = null;
 
@@ -326,6 +327,7 @@ export class DebuggerHub {
     const rec = this.tabsById.get(tabId);
     if (rec) rec.attached = false;
     this.isolatedContexts.delete(tabId);
+    this.warmedTabs.delete(tabId);
   }
 
   handleTabRemoved(tabId: number): void {
@@ -334,6 +336,7 @@ export class DebuggerHub {
 
   private cleanupTab(tabId: number): void {
     this.isolatedContexts.delete(tabId);
+    this.warmedTabs.delete(tabId);
     const rec = this.tabsById.get(tabId);
     if (!rec) return;
     this.tabsById.delete(tabId);
@@ -366,6 +369,24 @@ export class DebuggerHub {
       void this.persistSessionState();
     } catch {
       // Non-fatal if window is closing or incognito mismatch
+    }
+  }
+
+  async ensureCompositorWarmed(tabId: number): Promise<void> {
+    if (this.warmedTabs.has(tabId)) return;
+    try {
+      await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+    } catch {
+      // optional on older targets
+    }
+    try {
+      await this.sendCdp(tabId, "Page.captureScreenshot", {
+        format: "png",
+        clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+      });
+      this.warmedTabs.add(tabId);
+    } catch {
+      // non-fatal if target is mid-transition
     }
   }
 

@@ -707,6 +707,7 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const force = Boolean(params.force);
+      await hub.ensureCompositorWarmed(tabId);
       const box = await resolveTargetAcrossNav(hub, tabId, target, !force, true, true, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
         throw new Error(box.reason || `Cannot click target: ${target}`);
@@ -743,6 +744,7 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const value = String(params.value ?? "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
+      await hub.ensureCompositorWarmed(tabId);
       const box = await resolveTargetAcrossNav(hub, tabId, target, false, true, true, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot fill target: ${target}`);
@@ -850,6 +852,7 @@ export async function dispatchAction(
       const tabId = await resolveTabId(hub, params, false);
       const keyName = String(params.key || "Enter");
       const combo = parseKeyCombo(keyName);
+      await hub.ensureCompositorWarmed(tabId);
       await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         modifiers: combo.modifiers,
@@ -871,6 +874,7 @@ export async function dispatchAction(
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 5_000;
+      await hub.ensureCompositorWarmed(tabId);
       const box = await resolveTargetAcrossNav(hub, tabId, target, false, true, true, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot hover target: ${target}`);
@@ -951,6 +955,10 @@ export async function dispatchAction(
       } finally {
         hub.setHandoffActive(tabId, false);
       }
+    }
+    case "extension_reload": {
+      setTimeout(() => chrome.runtime.reload(), 120);
+      return { reloading: true };
     }
     default:
       throw new Error(`Unsupported command: ${method}`);
