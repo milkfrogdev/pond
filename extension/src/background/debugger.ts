@@ -191,8 +191,8 @@ export class DebuggerHub {
     });
     this.sessionTabId.set(session, tabId);
 
-    await this.placeInGroup(tabId, created.windowId);
     await this.attach(tabId);
+    await this.placeInGroup(tabId, created.windowId);
     void this.persistSessionState();
     return tabId;
   }
@@ -252,6 +252,13 @@ export class DebuggerHub {
       await chrome.debugger.sendCommand({ tabId }, "Page.enable");
     } catch {
       // Non-fatal if Page domain already enabled or transitioning
+    }
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
+        enabled: true,
+      });
+    } catch {
+      // Optional on unsupported targets
     }
   }
 
@@ -372,22 +379,27 @@ export class DebuggerHub {
     }
   }
 
-  async ensureCompositorWarmed(tabId: number): Promise<void> {
-    if (this.warmedTabs.has(tabId)) return;
+  async ensureCompositorWarmed(tabId: number): Promise<boolean> {
+    if (this.warmedTabs.has(tabId)) return true;
     try {
       await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
     } catch {
       // optional on older targets
     }
-    try {
-      await this.sendCdp(tabId, "Page.captureScreenshot", {
+    const warmed = await Promise.race<boolean>([
+      this.sendCdp(tabId, "Page.captureScreenshot", {
         format: "png",
         clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
-      });
+        optimizeForSpeed: true,
+      })
+        .then(() => true)
+        .catch(() => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 600)),
+    ]);
+    if (warmed) {
       this.warmedTabs.add(tabId);
-    } catch {
-      // non-fatal if target is mid-transition
     }
+    return warmed;
   }
 
   async sendCdp<T = Record<string, unknown>>(

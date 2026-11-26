@@ -364,11 +364,19 @@ function extractPageTextInPage(
     container = queryDeep(scope.trim());
   }
   if (!container) {
-    container =
-      document.querySelector("article") ||
-      document.querySelector("main") ||
-      document.querySelector('[role="main"]') ||
-      document.body;
+    const candidates = Array.from(
+      document.querySelectorAll('article, main, [role="main"]'),
+    );
+    let best: Element | null = null;
+    let bestLen = 0;
+    for (const cand of candidates) {
+      const len = ((cand as HTMLElement).innerText || "").trim().length;
+      if (len > bestLen) {
+        best = cand;
+        bestLen = len;
+      }
+    }
+    container = bestLen >= 40 ? best : document.body;
   }
 
   const raw = ((container as HTMLElement | null)?.innerText || container?.textContent || "")
@@ -707,36 +715,67 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const force = Boolean(params.force);
-      await hub.ensureCompositorWarmed(tabId);
+      const warmed = await hub.ensureCompositorWarmed(tabId);
       const box = await resolveTargetAcrossNav(hub, tabId, target, !force, true, true, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
         throw new Error(box.reason || `Cannot click target: ${target}`);
       }
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        x: box.x,
-        y: box.y,
-        buttons: 0,
-        pointerType: "mouse",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x: box.x,
-        y: box.y,
-        button: "left",
-        buttons: 1,
-        clickCount: 1,
-        pointerType: "mouse",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x: box.x,
-        y: box.y,
-        button: "left",
-        buttons: 0,
-        clickCount: 1,
-        pointerType: "mouse",
-      });
+      if (warmed) {
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: box.x,
+          y: box.y,
+          buttons: 0,
+          pointerType: "mouse",
+        });
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: box.x,
+          y: box.y,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: box.x,
+          y: box.y,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+      } else {
+        await hub.evalFn(
+          tabId,
+          (sel: string) => {
+            const g = window as unknown as { __pondRefs?: Map<string, Element> };
+            const visit = (root: Document | ShadowRoot): Element | null => {
+              try {
+                const hit = root.querySelector(sel);
+                if (hit) return hit;
+              } catch {
+                // ignore
+              }
+              for (const el of root.querySelectorAll("*")) {
+                if (el.shadowRoot) {
+                  const n = visit(el.shadowRoot);
+                  if (n) return n;
+                }
+              }
+              return null;
+            };
+            const el = sel.startsWith("@e") ? (g.__pondRefs?.get(sel) ?? null) : visit(document);
+            if (el instanceof HTMLElement) {
+              el.focus();
+              el.click();
+            }
+          },
+          [target],
+          "ISOLATED",
+        );
+      }
       return { clicked: target, x: Math.round(box.x), y: Math.round(box.y) };
     }
     case "fill": {
@@ -744,29 +783,59 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const value = String(params.value ?? "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
-      await hub.ensureCompositorWarmed(tabId);
+      const warmed = await hub.ensureCompositorWarmed(tabId);
       const box = await resolveTargetAcrossNav(hub, tabId, target, false, true, true, timeoutMs);
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot fill target: ${target}`);
       }
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x: box.x,
-        y: box.y,
-        button: "left",
-        buttons: 1,
-        clickCount: 1,
-        pointerType: "mouse",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x: box.x,
-        y: box.y,
-        button: "left",
-        buttons: 0,
-        clickCount: 1,
-        pointerType: "mouse",
-      });
+      if (warmed) {
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: box.x,
+          y: box.y,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: box.x,
+          y: box.y,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+      } else {
+        await hub.evalFn(
+          tabId,
+          (sel: string) => {
+            const g = window as unknown as { __pondRefs?: Map<string, Element> };
+            const visit = (root: Document | ShadowRoot): Element | null => {
+              try {
+                const hit = root.querySelector(sel);
+                if (hit) return hit;
+              } catch {
+                // ignore
+              }
+              for (const el of root.querySelectorAll("*")) {
+                if (el.shadowRoot) {
+                  const n = visit(el.shadowRoot);
+                  if (n) return n;
+                }
+              }
+              return null;
+            };
+            const el = sel.startsWith("@e") ? (g.__pondRefs?.get(sel) ?? null) : visit(document);
+            if (el instanceof HTMLElement) {
+              el.focus();
+            }
+          },
+          [target],
+          "ISOLATED",
+        );
+      }
       await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         modifiers: 2,
