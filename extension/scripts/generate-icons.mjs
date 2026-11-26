@@ -7,24 +7,52 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ICONS_DIR = path.resolve(__dirname, "../public/icons");
 
-// Concept 18 final: single-frame pure obsidian browser window, crisp pure-white dots, slender ripples, sleek cursor
+function pt(cx, cy, r, deg) {
+  const rad = (deg * Math.PI) / 180;
+  return [+(cx + r * Math.cos(rad)).toFixed(2), +(cy + r * Math.sin(rad)).toFixed(2)];
+}
+
+function openRingArc(cx, cy, r, gapStartDeg, gapEndDeg) {
+  // Draw clockwise from gapEndDeg around to gapStartDeg (leaving gap in [gapStartDeg, gapEndDeg])
+  const [x1, y1] = pt(cx, cy, r, gapEndDeg);
+  const [x2, y2] = pt(cx, cy, r, gapStartDeg);
+  const sweepSpan = (360 - (gapEndDeg - gapStartDeg)) % 360;
+  const largeArc = sweepSpan > 180 ? 1 : 0;
+  return `M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2}`;
+}
+
+function symmetricCursor(tx, ty, wingA, wingB, notchA, notchB, tailA, tailB) {
+  const p = [
+    [tx, ty],
+    [tx + wingA, ty + wingB],
+    [tx + notchA, ty + notchB],
+    [tx + tailA, ty + tailB],
+    [tx + tailB, ty + tailA],
+    [tx + notchB, ty + notchA],
+    [tx + wingB, ty + wingA],
+  ];
+  return `M ${p.map(([x, y]) => `${+x.toFixed(2)} ${+y.toFixed(2)}`).join(" L ")} Z`;
+}
+
+// Concept 18 final: mathematically centered & concentric single-frame pure obsidian browser window
 export function buildPondIconSvg(size = 128) {
   const isMicro = size <= 16;
   const isSmall = size <= 32;
-  const innerW = isMicro ? 7.0 : isSmall ? 4.4 : 3.4;
+  const cx = 64;
+  const cy = 78; // exact midpoint of viewport y=30..126
+  const innerW = isMicro ? 7.2 : isSmall ? 4.4 : 3.4;
   const outerW = isSmall ? 3.8 : 3.0;
   const barW = isMicro ? 3.6 : isSmall ? 2.4 : 1.7;
   const dotR = isMicro ? 4.2 : isSmall ? 3.4 : 3.0;
 
   const ripples = isMicro
-    ? `<path d="M 82 72 A 23 23 0 1 0 58 100" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
-    : `<path d="M 89 72 A 30 30 0 1 0 60 106" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
-  <path d="M 76.5 72.5 A 17.5 17.5 0 1 0 60 93.5" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
+    ? `<path d="${openRingArc(cx, cy, 24, 14, 76)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
+    : `<path d="${openRingArc(cx, cy, 30, 17, 73)}" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
+  <path d="${openRingArc(cx, cy, 18, 13, 77)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
 
-  // Sleek elongated cursor arrow matching refined Concept 18 proportions
   const cursorPath = isMicro
-    ? "M 59 73 L 70 111 L 76.5 99.5 L 88.5 111.5 L 94.5 105.5 L 82.5 93.5 L 94 87 Z"
-    : "M 61 75 L 72.2 108.5 L 78.2 98.2 L 90.2 110.2 L 95.4 105 L 83.4 93 L 93.8 87 Z";
+    ? symmetricCursor(cx + 1, cy + 1, 10, 32, 16, 23, 27, 34)
+    : symmetricCursor(cx + 2, cy + 2, 9.5, 28.5, 15, 20.5, 24.5, 30);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <rect x="2" y="2" width="124" height="124" rx="28" fill="#08090c"/>
