@@ -34,32 +34,32 @@ function symmetricCursor(tx, ty, wingA, wingB, notchA, notchB, tailA, tailB) {
   return `M ${p.map(([x, y]) => `${+x.toFixed(2)} ${+y.toFixed(2)}`).join(" L ")} Z`;
 }
 
-// Concept 18 final: mathematically centered & concentric single-frame pure obsidian browser window
+// Concept 18 final: whole-icon centered & concentric single-frame pure obsidian browser window
 export function buildPondIconSvg(size = 128) {
   const isMicro = size <= 16;
   const isSmall = size <= 32;
-  const cx = 64;
-  const cy = 78; // exact midpoint of viewport y=30..126
+  const cx = 63;
+  const cy = 66; // centered in the whole 128x128 tile (optical balance with cursor tail)
   const innerW = isMicro ? 7.2 : isSmall ? 4.4 : 3.4;
   const outerW = isSmall ? 3.8 : 3.0;
   const barW = isMicro ? 3.6 : isSmall ? 2.4 : 1.7;
   const dotR = isMicro ? 4.2 : isSmall ? 3.4 : 3.0;
 
   const ripples = isMicro
-    ? `<path d="${openRingArc(cx, cy, 24, 14, 76)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
-    : `<path d="${openRingArc(cx, cy, 30, 17, 73)}" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
-  <path d="${openRingArc(cx, cy, 18, 13, 77)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
+    ? `<path d="${openRingArc(cx, cy, 23, 14, 76)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
+    : `<path d="${openRingArc(cx, cy, 28, 17, 73)}" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
+  <path d="${openRingArc(cx, cy, 16.5, 13, 77)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
 
   const cursorPath = isMicro
-    ? symmetricCursor(cx + 1, cy + 1, 10, 32, 16, 23, 27, 34)
-    : symmetricCursor(cx + 2, cy + 2, 9.5, 28.5, 15, 20.5, 24.5, 30);
+    ? symmetricCursor(cx + 1, cy + 1, 9.5, 30.5, 15, 22, 25.5, 32)
+    : symmetricCursor(cx + 2, cy + 2, 9, 27, 14.5, 19.5, 23.5, 28.5);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <rect x="2" y="2" width="124" height="124" rx="28" fill="#08090c"/>
   <rect x="2.6" y="2.6" width="122.8" height="122.8" rx="27.4" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.2"/>
-  <line x1="2" y1="30" x2="126" y2="30" stroke="#ffffff" stroke-opacity="0.16" stroke-width="${barW}"/>
-  <circle cx="22" cy="17.5" r="${dotR}" fill="#ffffff"/>
-  <circle cx="34" cy="17.5" r="${dotR}" fill="#ffffff"/>
+  <line x1="2" y1="28" x2="126" y2="28" stroke="#ffffff" stroke-opacity="0.16" stroke-width="${barW}"/>
+  <circle cx="22" cy="16.5" r="${dotR}" fill="#ffffff"/>
+  <circle cx="34" cy="16.5" r="${dotR}" fill="#ffffff"/>
   ${ripples}
   <path d="${cursorPath}" fill="#ffffff"/>
 </svg>\n`;
