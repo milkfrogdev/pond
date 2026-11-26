@@ -7,38 +7,32 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ICONS_DIR = path.resolve(__dirname, "../public/icons");
 
-// Concept 18 refined: Obsidian Monochrome minimal browser window + concentric pond ripples + precision cursor
+// Concept 18 final: single-frame pure obsidian browser window, crisp pure-white dots, slender ripples, sleek cursor
 export function buildPondIconSvg(size = 128) {
   const isMicro = size <= 16;
   const isSmall = size <= 32;
-  const frameStroke = isMicro ? 7.6 : isSmall ? 5.6 : 4.2;
-  const barStroke = isMicro ? 5.6 : isSmall ? 4.2 : 3.2;
-  const dotR = isMicro ? 3.8 : isSmall ? 3.1 : 2.6;
+  const innerW = isMicro ? 7.0 : isSmall ? 4.4 : 3.4;
+  const outerW = isSmall ? 3.8 : 3.0;
+  const barW = isMicro ? 3.6 : isSmall ? 2.4 : 1.7;
+  const dotR = isMicro ? 4.2 : isSmall ? 3.4 : 3.0;
 
   const ripples = isMicro
-    ? `<circle cx="60" cy="71" r="17" stroke="#f8fafc" stroke-opacity="0.92" stroke-width="7.2"/>`
-    : `<circle cx="61" cy="71" r="22" stroke="#f8fafc" stroke-opacity="${isSmall ? "0.45" : "0.34"}" stroke-width="${isSmall ? 4.6 : 4.0}"/>
-  <circle cx="61" cy="71" r="12.5" stroke="#f8fafc" stroke-opacity="0.92" stroke-width="${isSmall ? 5.2 : 4.6}"/>`;
+    ? `<path d="M 82 72 A 23 23 0 1 0 58 100" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
+    : `<path d="M 89 72 A 30 30 0 1 0 60 106" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
+  <path d="M 76.5 72.5 A 17.5 17.5 0 1 0 60 93.5" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
 
+  // Sleek elongated cursor arrow matching refined Concept 18 proportions
   const cursorPath = isMicro
-    ? "M 59 69 L 69 98 L 74.5 89.5 L 83.5 98.5 L 89 93 L 80 84 L 88.5 78.5 Z"
-    : "M 61 71 L 69.5 95.5 L 73.8 88.5 L 81.5 96.2 L 86.2 91.5 L 78.5 83.8 L 85.5 79.5 Z";
+    ? "M 59 73 L 70 111 L 76.5 99.5 L 88.5 111.5 L 94.5 105.5 L 82.5 93.5 L 94 87 Z"
+    : "M 61 75 L 72.2 108.5 L 78.2 98.2 L 90.2 110.2 L 95.4 105 L 83.4 93 L 93.8 87 Z";
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <defs>
-    <clipPath id="pond-win-clip">
-      <rect x="20" y="22" width="88" height="84" rx="14"/>
-    </clipPath>
-  </defs>
-  <rect x="3" y="3" width="122" height="122" rx="28" fill="#0b0d12" stroke="#2c313d" stroke-width="2.2"/>
-  <rect x="20" y="22" width="88" height="84" rx="14" fill="#10131a"/>
-  <rect x="20" y="22" width="88" height="20" fill="#1b202b" clip-path="url(#pond-win-clip)"/>
-  <line x1="20" y1="42" x2="108" y2="42" stroke="#94a3b8" stroke-opacity="0.68" stroke-width="${barStroke}"/>
-  <circle cx="32.5" cy="32" r="${dotR}" fill="#f8fafc"/>
-  <circle cx="43.5" cy="32" r="${dotR}" fill="#94a3b8"/>
-  <rect x="20" y="22" width="88" height="84" rx="14" stroke="#cbd5e1" stroke-width="${frameStroke}"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#08090c"/>
+  <rect x="2.6" y="2.6" width="122.8" height="122.8" rx="27.4" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.2"/>
+  <line x1="2" y1="30" x2="126" y2="30" stroke="#ffffff" stroke-opacity="0.16" stroke-width="${barW}"/>
+  <circle cx="22" cy="17.5" r="${dotR}" fill="#ffffff"/>
+  <circle cx="34" cy="17.5" r="${dotR}" fill="#ffffff"/>
   ${ripples}
-  <path d="${cursorPath}" fill="#10131a" stroke="#10131a" stroke-width="${isMicro ? 8.5 : 7.0}" stroke-linejoin="round"/>
   <path d="${cursorPath}" fill="#ffffff"/>
 </svg>\n`;
 }
@@ -167,4 +161,4 @@ async function rasterizeWithChromeCdp(sizes) {
 fs.mkdirSync(ICONS_DIR, { recursive: true });
 fs.writeFileSync(path.join(ICONS_DIR, "icon.svg"), buildPondIconSvg(128), "utf-8");
 await rasterizeWithChromeCdp([16, 32, 48, 128]);
-console.log("Generated refined Concept 18 Obsidian Browser-Ripple icons (16, 32, 48, 128 PNG + SVG).");
+console.log("Generated sleek pure-obsidian single-frame icons (16, 32, 48, 128 PNG + SVG).");
