@@ -39,7 +39,7 @@ export function buildPondIconSvg(size = 128) {
   const isMicro = size <= 16;
   const isSmall = size <= 32;
   const cx = 63;
-  const cy = 66; // centered in the whole 128x128 tile (optical balance with cursor tail)
+  const cy = 72; // optical midpoint between full tile (64) and viewport (78)
   const innerW = isMicro ? 7.2 : isSmall ? 4.4 : 3.4;
   const outerW = isSmall ? 3.8 : 3.0;
   const barW = isMicro ? 3.6 : isSmall ? 2.4 : 1.7;
