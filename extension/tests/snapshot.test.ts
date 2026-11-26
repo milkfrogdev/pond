@@ -68,4 +68,39 @@ describe("collectSnapshotInPage", () => {
     expect(snap.lines[1]).toContain('select "Region" value="China" (2 options)');
     expect(snap.lines[2]).toContain('button "Shadow Action"');
   });
+
+  it("pierces same-origin iframes and marks inner elements with [frame]", () => {
+    document.body.innerHTML = `
+      <button id="outer-btn">Outer Submit</button>
+      <iframe id="inner-frame"></iframe>
+    `;
+    const outerBtn = document.getElementById("outer-btn")!;
+    const iframe = document.getElementById("inner-frame") as HTMLIFrameElement;
+    stubRect(outerBtn, { top: 10, bottom: 42 });
+    stubRect(iframe, { top: 80, left: 20, width: 320, height: 180, bottom: 260, right: 340 });
+
+    const frameDoc = iframe.contentDocument!;
+    frameDoc.body.innerHTML = `<button id="frame-btn">Inside Iframe</button>`;
+    const frameBtn = frameDoc.getElementById("frame-btn")!;
+    stubRect(frameBtn, { top: 15, left: 10, width: 120, height: 32, bottom: 47, right: 130 });
+
+    const snap = collectSnapshotInPage({ maxElements: 50 });
+    expect(snap.elements).toHaveLength(2);
+    expect(snap.elements[0].inFrame).toBeUndefined();
+    expect(snap.elements[1].inFrame).toBe(true);
+    expect(snap.lines[1]).toContain('button "Inside Iframe" [frame]');
+  });
+
+  it("retains opacity:0 styled custom checkboxes while hiding opacity:0 buttons", () => {
+    document.body.innerHTML = `
+      <input id="custom-chk" type="checkbox" aria-label="Toggle Todo" style="opacity: 0" />
+      <button id="ghost-btn" style="opacity: 0">Ghost Button</button>
+    `;
+    stubRect(document.getElementById("custom-chk")!, { width: 40, height: 40 });
+    stubRect(document.getElementById("ghost-btn")!, { width: 100, height: 32 });
+
+    const snap = collectSnapshotInPage(50);
+    expect(snap.elements).toHaveLength(1);
+    expect(snap.lines[0]).toContain('input "Toggle Todo"');
+  });
 });

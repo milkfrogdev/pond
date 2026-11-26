@@ -17,6 +17,28 @@ export function isUrlAllowed(url: string): boolean {
   return !BLOCKED_SCHEMES.some((prefix) => lower.startsWith(prefix));
 }
 
+export interface DialogPolicy {
+  accept: boolean;
+  promptText?: string;
+}
+
+export interface DialogRecord {
+  type: string;
+  message: string;
+  defaultPrompt: string;
+  url: string;
+  accepted: boolean;
+  promptText?: string;
+  timestamp: number;
+}
+
+export interface OpenedChildTab {
+  tabId: number;
+  url: string;
+  title: string;
+  session: string;
+}
+
 interface InternalTabRecord {
   tabId: number;
   session: string;
@@ -61,6 +83,9 @@ export class DebuggerHub {
   private groupIdsByWindow = new Map<number, number>();
   private isolatedContexts = new Map<number, IsolatedWorldEntry>();
   private warmedTabs = new Set<number>();
+  private nextDialogPolicy = new Map<number, DialogPolicy>();
+  private lastDialogByTab = new Map<number, DialogRecord>();
+  private openedChildrenByOpener = new Map<number, number[]>();
   private settings: PondSettings;
   private hydratePromise: Promise<void> | null = null;
 
@@ -70,6 +95,10 @@ export class DebuggerHub {
 
   updateSettings(next: PondSettings): void {
     this.settings = next;
+  }
+
+  getSettings(): PondSettings {
+    return this.settings;
   }
 
   async ensureHydrated(): Promise<void> {
@@ -102,7 +131,9 @@ export class DebuggerHub {
               handoffActive: rec.handoffActive,
               lastUsedAt: rec.lastUsedAt,
             });
-            this.sessionTabId.set(rec.session, rec.tabId);
+            if (!this.sessionTabId.has(rec.session)) {
+              this.sessionTabId.set(rec.session, rec.tabId);
+            }
           }
         } catch {
           // Tab was closed while SW was suspended
@@ -157,6 +188,118 @@ export class DebuggerHub {
     this.isolatedContexts.delete(tabId);
   }
 
+  invalidateTabFrameState(tabId: number): void {
+    this.isolatedContexts.delete(tabId);
+    this.warmedTabs.delete(tabId);
+  }
+
+  setNextDialogPolicy(tabId: number, policy: DialogPolicy): void {
+    this.nextDialogPolicy.set(tabId, policy);
+  }
+
+  getLastDialog(tabId: number): DialogRecord | null {
+    return this.lastDialogByTab.get(tabId) ?? null;
+  }
+
+  async handleJavaScriptDialogOpening(
+    tabId: number,
+    params: { type?: string; message?: string; defaultPrompt?: string; url?: string },
+  ): Promise<void> {
+    const policy = this.nextDialogPolicy.get(tabId) ?? { accept: true };
+    this.nextDialogPolicy.delete(tabId);
+
+    const record: DialogRecord = {
+      type: String(params.type || "alert"),
+      message: String(params.message || ""),
+      defaultPrompt: String(params.defaultPrompt || ""),
+      url: String(params.url || ""),
+      accepted: policy.accept,
+      promptText: policy.promptText,
+      timestamp: Date.now(),
+    };
+    this.lastDialogByTab.set(tabId, record);
+
+    const cdpParams: Record<string, unknown> = { accept: policy.accept };
+    if (policy.accept && policy.promptText !== undefined) {
+      cdpParams.promptText = policy.promptText;
+    }
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", cdpParams);
+    } catch {
+      // Dialog may already have been closed by user or navigation
+    }
+  }
+
+  handleTabCreated(tab: chrome.tabs.Tab): void {
+    if (tab.id === undefined || tab.openerTabId === undefined) return;
+    const parent = this.tabsById.get(tab.openerTabId);
+    if (parent && !this.tabsById.has(tab.id)) {
+      this.registerOpenedChild(tab.openerTabId, tab.id, tab.windowId, parent.session);
+      return;
+    }
+    void this.ensureHydrated().then(() => {
+      if (tab.id === undefined || tab.openerTabId === undefined) return;
+      const hydratedParent = this.tabsById.get(tab.openerTabId);
+      if (!hydratedParent || this.tabsById.has(tab.id)) return;
+      this.registerOpenedChild(tab.openerTabId, tab.id, tab.windowId, hydratedParent.session);
+    });
+  }
+
+  registerOpenedChild(
+    openerTabId: number,
+    childTabId: number,
+    windowId: number | undefined,
+    session: string,
+  ): void {
+    if (!this.tabsById.has(childTabId)) {
+      this.tabsById.set(childTabId, {
+        tabId: childTabId,
+        session,
+        adopted: false,
+        attached: false,
+        handoffActive: false,
+        lastUsedAt: Date.now(),
+      });
+    }
+    const list = this.openedChildrenByOpener.get(openerTabId) ?? [];
+    if (!list.includes(childTabId)) {
+      list.push(childTabId);
+      if (list.length > 10) list.shift();
+      this.openedChildrenByOpener.set(openerTabId, list);
+    }
+    void this.placeInGroup(childTabId, windowId);
+    void this.persistSessionState();
+  }
+
+  getSessionForTab(tabId: number): string {
+    return this.tabsById.get(tabId)?.session || "default";
+  }
+
+  clearOpenedChildren(openerTabId: number): void {
+    this.openedChildrenByOpener.delete(openerTabId);
+  }
+
+  async drainOpenedChildren(openerTabId: number): Promise<OpenedChildTab[]> {
+    const ids = this.openedChildrenByOpener.get(openerTabId) ?? [];
+    this.openedChildrenByOpener.delete(openerTabId);
+    const out: OpenedChildTab[] = [];
+    for (const id of ids) {
+      try {
+        const info = await chrome.tabs.get(id);
+        const rec = this.tabsById.get(id);
+        out.push({
+          tabId: id,
+          url: info.url || info.pendingUrl || "",
+          title: info.title || "",
+          session: rec?.session || "default",
+        });
+      } catch {
+        // Tab closed immediately
+      }
+    }
+    return out;
+  }
+
   async ensureSessionTab(session: string, initialUrl?: string): Promise<number> {
     await this.ensureHydrated();
     const existingId = this.sessionTabId.get(session);
@@ -204,7 +347,7 @@ export class DebuggerHub {
       throw new Error(`Refusing to attach to internal browser page: ${info.url}`);
     }
     const existing = this.tabsById.get(tabId);
-    if (existing) {
+    if (existing && this.sessionTabId.get(existing.session) === tabId) {
       this.sessionTabId.delete(existing.session);
     }
     const prevSessionTab = this.sessionTabId.get(session);
@@ -344,6 +487,9 @@ export class DebuggerHub {
   private cleanupTab(tabId: number): void {
     this.isolatedContexts.delete(tabId);
     this.warmedTabs.delete(tabId);
+    this.nextDialogPolicy.delete(tabId);
+    this.lastDialogByTab.delete(tabId);
+    this.openedChildrenByOpener.delete(tabId);
     const rec = this.tabsById.get(tabId);
     if (!rec) return;
     this.tabsById.delete(tabId);
@@ -454,17 +600,97 @@ export class DebuggerHub {
     return world.executionContextId;
   }
 
+  async captureTabScreenshot(tabId: number, fullPage: boolean): Promise<string> {
+    const take = () =>
+      this.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: fullPage,
+      });
+
+    const direct = await Promise.race<string | null>([
+      take()
+        .then((r) => r.data)
+        .catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+    ]);
+    if (direct) {
+      this.warmedTabs.add(tabId);
+      return direct;
+    }
+
+    // Collapsed/background tab compositor is frozen by Chromium; briefly wake
+    // one frame and immediately restore the user's previous active tab & group state.
+    const targetInfo = await chrome.tabs.get(tabId);
+    const prevTabs =
+      targetInfo.windowId !== undefined
+        ? await chrome.tabs.query({ active: true, windowId: targetInfo.windowId })
+        : [];
+    const prevActiveId = prevTabs[0]?.id;
+    let groupIdToCollapse: number | undefined;
+    if (targetInfo.groupId !== undefined && targetInfo.groupId >= 0 && chrome.tabGroups) {
+      try {
+        const grp = await chrome.tabGroups.get(targetInfo.groupId);
+        if (grp.collapsed) groupIdToCollapse = grp.id;
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      if (groupIdToCollapse !== undefined) {
+        await chrome.tabGroups
+          .update(groupIdToCollapse, { collapsed: false })
+          .catch(() => {});
+      }
+      await chrome.tabs.update(tabId, { active: true });
+      await this.sendCdp(tabId, "Page.bringToFront").catch(() => {});
+      await new Promise((r) => setTimeout(r, 150));
+      const shot = await Promise.race<{ data: string } | null>([
+        take().catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+      ]);
+      if (shot?.data) {
+        this.warmedTabs.add(tabId);
+        return shot.data;
+      }
+      // Last-resort fallback when OS window is fully minimized/occluded:
+      // chrome.tabs.captureVisibleTab works on the active tab surface directly.
+      if (targetInfo.windowId !== undefined && chrome.tabs.captureVisibleTab) {
+        const dataUrl = await chrome.tabs.captureVisibleTab(targetInfo.windowId, {
+          format: "png",
+        });
+        const prefix = "data:image/png;base64,";
+        if (dataUrl.startsWith(prefix)) {
+          return dataUrl.slice(prefix.length);
+        }
+      }
+      throw new Error("Timed out capturing screenshot (browser window may be minimized)");
+    } finally {
+      if (prevActiveId !== undefined && prevActiveId !== tabId) {
+        await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
+      }
+      if (groupIdToCollapse !== undefined) {
+        await chrome.tabGroups
+          .update(groupIdToCollapse, { collapsed: true })
+          .catch(() => {});
+      }
+    }
+  }
+
   async evalExpr<T = unknown>(
     tabId: number,
     expression: string,
     world: "ISOLATED" | "MAIN" = "ISOLATED",
     returnByValue = true,
+    userGesture = false,
   ): Promise<T> {
     const runOnce = async (): Promise<CdpEvalResponse> => {
       const params: Record<string, unknown> = {
         expression,
         awaitPromise: true,
         returnByValue,
+        ...(userGesture ? { userGesture: true } : {}),
       };
       if (world === "ISOLATED") {
         params.contextId = await this.getOrCreateIsolatedContext(tabId);
@@ -512,8 +738,9 @@ export class DebuggerHub {
     func: (...args: A) => T | Promise<T>,
     args: A,
     world: "ISOLATED" | "MAIN" = "ISOLATED",
+    userGesture = false,
   ): Promise<T> {
     const expression = `(${func.toString()})(...${JSON.stringify(args)})`;
-    return this.evalExpr<T>(tabId, expression, world, true);
+    return this.evalExpr<T>(tabId, expression, world, true, userGesture);
   }
 }

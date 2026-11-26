@@ -4,26 +4,34 @@ mod installer;
 mod mcp;
 mod protocol;
 mod relay;
-mod workflows;
 
 use base64::Engine;
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use client::RelayClient;
-use config::{resolve_relay_port, PondPaths};
+use config::{load_or_create_relay_token, resolve_relay_port, PairedStore, PondPaths};
 use installer::{
-    install_for_targets, install_windows_relay_task, start_windows_relay_task,
-    uninstall_for_targets, uninstall_windows_relay_task, AgentTarget,
+    inspect_agent_mcp_entry, install_for_targets, install_windows_relay_task,
+    is_windows_relay_task_installed, start_windows_relay_task, uninstall_for_targets,
+    uninstall_windows_relay_task, AgentTarget,
 };
-use workflows::flow::{run_generate, run_status, FlowGenerateOptions};
+
+#[cfg(windows)]
+extern "system" {
+    fn FreeConsole() -> i32;
+}
 
 #[derive(Parser)]
-#[command(name = "pond", version, about = "Pond — Self-contained AI browser bridge CLI & MCP")]
+#[command(name = "pond", version, about = "Pond — Local-first pure-CDP AI browser bridge (CLI & MCP)")]
 struct Cli {
+    #[arg(long, global = true, help = "Override Pond data directory (defaults to POND_HOME or ~/.pond)")]
+    home: Option<PathBuf>,
+
     #[arg(long, global = true, help = "Override local relay port (default 19816)")]
     port: Option<u16>,
 
@@ -36,12 +44,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the local Pond HTTP/WebSocket relay in foreground
-    Serve,
+    /// Start the local Pond HTTP/WebSocket relay
+    Serve {
+        /// Detach console window on Windows when started from Task Scheduler
+        #[arg(long)]
+        background: bool,
+    },
     /// Run the Pond stdio MCP server
     Mcp,
     /// Check relay status and connected browser extensions
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run full local diagnostics (paths, token, relay, paired browsers, MCP configs, task)
+    Doctor {
         #[arg(long)]
         json: bool,
     },
@@ -173,13 +190,26 @@ enum Commands {
         #[arg(long)]
         tab: Option<i64>,
     },
-    /// Press a keyboard key (Enter, Escape, Tab, etc.)
+    /// Press a keyboard key or combo (Enter, Escape, Control+K, etc.)
     Press {
         key: String,
         #[arg(long, default_value = "default")]
         session: String,
         #[arg(long)]
         tab: Option<i64>,
+    },
+    /// Configure handling of the next JS alert/confirm/prompt dialog or read the last one
+    Dialog {
+        #[arg(long)]
+        accept: Option<bool>,
+        #[arg(long)]
+        prompt_text: Option<String>,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        tab: Option<i64>,
+        #[arg(long)]
+        json: bool,
     },
     /// Wait for a selector to become visible
     Wait {
@@ -224,8 +254,6 @@ enum Commands {
         #[arg(long)]
         tab: Option<i64>,
     },
-    /// Built-in Google Flow image generation workflow
-    Flow(FlowArgs),
 }
 
 #[derive(Subcommand)]
@@ -260,59 +288,33 @@ enum TabsAction {
     },
 }
 
-#[derive(Args)]
-struct FlowArgs {
-    #[command(subcommand)]
-    action: FlowAction,
-}
-
-#[derive(Subcommand)]
-enum FlowAction {
-    /// Check Google Flow authentication state in connected browser
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Generate image(s) via Google Flow and save directly to disk
-    Generate {
-        #[arg(long)]
-        prompt: String,
-        #[arg(long)]
-        out: String,
-        #[arg(long, default_value = "1:1")]
-        aspect: String,
-        #[arg(long, default_value_t = 1)]
-        count: u8,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        thinking: Option<String>,
-        #[arg(long, default_value = "1k")]
-        quality: String,
-        #[arg(long)]
-        project_url: Option<String>,
-        #[arg(long)]
-        new_project: bool,
-        #[arg(long, default_value_t = 120)]
-        timeout: u64,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let paths = match PondPaths::resolve() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            std::process::exit(1);
-        }
+    let custom_home = cli
+        .home
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .or_else(|| {
+            std::env::var("POND_HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let paths = match &cli.home {
+        Some(dir) => PondPaths::from_home(dir.clone()),
+        None => match PondPaths::resolve() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        },
     };
     let port = resolve_relay_port(cli.port);
 
-    let exit_code = match run_cli(cli, paths, port).await {
+    let exit_code = match run_cli(cli, paths, custom_home, port).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("ERROR: {err}");
@@ -326,17 +328,32 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
+async fn run_cli(
+    cli: Cli,
+    paths: PondPaths,
+    custom_home: Option<String>,
+    port: u16,
+) -> Result<i32, String> {
     let browser_id = cli.browser;
 
     match cli.command {
-        Commands::Serve => {
+        Commands::Serve { background } => {
+            #[cfg(windows)]
+            if background {
+                unsafe {
+                    let _ = FreeConsole();
+                }
+            }
+            let _ = background;
             relay::run_serve(paths, port).await?;
             Ok(0)
         }
         Commands::Mcp => {
             mcp::run_mcp_stdio(paths, port).await?;
             Ok(0)
+        }
+        Commands::Doctor { json } => {
+            run_doctor(&paths, port, json).await
         }
         Commands::Status { json } => {
             let client = RelayClient::new(&paths, port)?;
@@ -431,7 +448,7 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             match action {
                 RelayAction::Install => {
-                    install_windows_relay_task(&paths, &exe, port)?;
+                    install_windows_relay_task(&paths, &exe, port, custom_home.as_deref())?;
                     println!("Installed Windows Scheduled Task '{}'.", installer::RELAY_TASK_NAME);
                     Ok(0)
                 }
@@ -457,12 +474,12 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
         }
         Commands::Install { agent, no_task } => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let updated = install_for_targets(&agent, &exe, port)?;
+            let updated = install_for_targets(&agent, &exe, port, custom_home.as_deref())?;
             for line in updated {
                 println!("Configured {line}");
             }
             if !no_task {
-                install_windows_relay_task(&paths, &exe, port)?;
+                install_windows_relay_task(&paths, &exe, port, custom_home.as_deref())?;
                 let _ = start_windows_relay_task();
                 println!("Registered & started Scheduled Task '{}'.", installer::RELAY_TASK_NAME);
             }
@@ -649,7 +666,12 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
         Commands::Reload { force, session, tab } => {
             let client = RelayClient::new(&paths, port)?;
             let res = client
-                .call_cmd(browser_id, "reload", json!({ "session": session, "tab_id": tab, "force": force }), Some(25_000))
+                .call_cmd(
+                    browser_id,
+                    "reload",
+                    json!({ "session": session, "tab_id": tab, "force": force }),
+                    Some(25_000),
+                )
                 .await?;
             print_result(&res, false);
             Ok(0)
@@ -701,6 +723,30 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
                 )
                 .await?;
             print_result(&res, false);
+            Ok(0)
+        }
+        Commands::Dialog {
+            accept,
+            prompt_text,
+            session,
+            tab,
+            json,
+        } => {
+            let client = RelayClient::new(&paths, port)?;
+            let res = client
+                .call_cmd(
+                    browser_id,
+                    "dialog",
+                    json!({
+                        "session": session,
+                        "tab_id": tab,
+                        "accept": accept,
+                        "prompt_text": prompt_text
+                    }),
+                    Some(15_000),
+                )
+                .await?;
+            print_result(&res, json);
             Ok(0)
         }
         Commands::Wait {
@@ -796,68 +842,106 @@ async fn run_cli(cli: Cli, paths: PondPaths, port: u16) -> Result<i32, String> {
             print_result(&res, false);
             Ok(0)
         }
-        Commands::Flow(flow_args) => {
-            let client = RelayClient::new(&paths, port)?;
-            match flow_args.action {
-                FlowAction::Status { json } => {
-                    let res = run_status(&client, &paths, browser_id.as_deref()).await?;
-                    print_result(&res, json);
-                    let authed = res
-                        .get("authenticated")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    Ok(if authed { 0 } else { 2 })
-                }
-                FlowAction::Generate {
-                    prompt,
-                    out,
-                    aspect,
-                    count,
-                    model,
-                    thinking,
-                    quality,
-                    project_url,
-                    new_project,
-                    timeout,
-                    json,
-                } => {
-                    let res = run_generate(
-                        &client,
-                        &paths,
-                        FlowGenerateOptions {
-                            prompt,
-                            out_path: out,
-                            aspect,
-                            count,
-                            model,
-                            thinking,
-                            quality,
-                            project_url,
-                            new_project,
-                            timeout_secs: timeout,
-                            browser_id,
-                        },
-                    )
-                    .await?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
-                    } else {
-                        for item in &res.outputs {
-                            println!(
-                                "Saved: {} ({}x{}, {} bytes)",
-                                item.path, item.width, item.height, item.bytes
-                            );
-                        }
-                        println!(
-                            "Project: {} | Elapsed: {}s | Warm hit: {}",
-                            res.project_url, res.elapsed_secs, res.warm_hit
-                        );
-                    }
-                    Ok(0)
-                }
+    }
+}
+
+async fn run_doctor(paths: &PondPaths, port: u16, json_out: bool) -> Result<i32, String> {
+    let exe = std::env::current_exe().ok();
+    let dir_ok = paths.ensure_dir().is_ok();
+    let token_ok = load_or_create_relay_token(paths).is_ok();
+    let paired_count = PairedStore::load(&paths.paired_browsers_path)
+        .map(|s| s.browsers.len())
+        .unwrap_or(0);
+    let port_listening = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .is_ok();
+
+    let relay_status = RelayClient::new(paths, port).ok();
+    let live = match relay_status {
+        Some(ref c) => c.status().await.ok(),
+        None => None,
+    };
+    let connected_count = live.as_ref().map(|s| s.browsers.len()).unwrap_or(0);
+    let task_registered = is_windows_relay_task_installed();
+
+    let mut clients = Vec::new();
+    for target in AgentTarget::All.expand() {
+        let (cfg_path, configured, cmd) = inspect_agent_mcp_entry(target);
+        let cmd_exists = cmd
+            .as_ref()
+            .map(|c| PathBuf::from(c).is_file())
+            .unwrap_or(false);
+        clients.push(json!({
+            "agent": target.display_name(),
+            "config_path": cfg_path.to_string_lossy(),
+            "configured": configured,
+            "command": cmd,
+            "command_exists": cmd_exists
+        }));
+    }
+
+    let report = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "executable": exe.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "pond_home": paths.home_dir.to_string_lossy(),
+        "pond_home_writable": dir_ok,
+        "relay_token_ready": token_ok,
+        "port": port,
+        "port_listening": port_listening,
+        "relay_healthy": live.is_some(),
+        "paired_browsers": paired_count,
+        "connected_browsers": connected_count,
+        "windows_task_registered": task_registered,
+        "mcp_clients": clients
+    });
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!("Pond Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+        println!("  Home dir      : {} [{}]", paths.home_dir.display(), if dir_ok { "OK" } else { "ERR" });
+        println!("  Relay token   : {}", if token_ok { "OK" } else { "ERR" });
+        println!(
+            "  Local relay   : 127.0.0.1:{port} [{}]",
+            if live.is_some() {
+                "ONLINE"
+            } else if port_listening {
+                "PORT IN USE BY OTHER PROCESS OR TOKEN MISMATCH"
+            } else {
+                "OFFLINE"
             }
+        );
+        println!("  Browsers      : {connected_count} connected / {paired_count} paired");
+        #[cfg(windows)]
+        println!(
+            "  Relay task    : {} [{}]",
+            installer::RELAY_TASK_NAME,
+            if task_registered { "REGISTERED" } else { "NOT REGISTERED" }
+        );
+        println!("  MCP clients   :");
+        for item in report["mcp_clients"].as_array().into_iter().flatten() {
+            let name = item["agent"].as_str().unwrap_or("");
+            let cfgd = item["configured"].as_bool().unwrap_or(false);
+            let exists = item["command_exists"].as_bool().unwrap_or(false);
+            let state = if !cfgd {
+                "not configured"
+            } else if exists {
+                "configured (OK)"
+            } else {
+                "configured (BINARY MISSING)"
+            };
+            println!("    - {name:<12}: {state}");
         }
     }
+
+    Ok(if dir_ok && token_ok && live.is_some() && connected_count > 0 {
+        0
+    } else {
+        1
+    })
 }
 
 fn print_result(val: &Value, json: bool) {

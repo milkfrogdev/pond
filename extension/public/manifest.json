@@ -32,7 +32,6 @@
     "tabGroups",
     "storage",
     "alarms",
-    "webNavigation",
     "notifications"
   ],
   "host_permissions": [

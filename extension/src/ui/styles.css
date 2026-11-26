@@ -785,7 +785,7 @@ body.popup-page {
   gap: 8px;
 }
 
-/* Options Workbench Shell (OfferLine Sidebar + Balanced Two-Column Grid) */
+/* Options Workbench Shell (Sidebar + Balanced Two-Column Grid) */
 body.options-page {
   min-height: 100vh;
 }

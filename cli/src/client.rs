@@ -1,5 +1,6 @@
 use reqwest::Client;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ pub struct RelayClient {
     base_url: String,
     token: String,
     port: u16,
+    home_dir: PathBuf,
 }
 
 impl RelayClient {
@@ -34,6 +36,7 @@ impl RelayClient {
             base_url: format!("http://127.0.0.1:{port}"),
             token,
             port,
+            home_dir: paths.home_dir.clone(),
         })
     }
 
@@ -57,33 +60,33 @@ impl RelayClient {
             return Ok(st);
         }
 
-        #[cfg(windows)]
-        let woke = Command::new("schtasks")
-            .args(["/Run", "/TN", POND_TASK_NAME])
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--home")
+            .arg(&self.home_dir)
+            .args(["serve", "--port", &self.port.to_string(), "--background"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(DETACHED_FLAGS);
+        }
+        let spawned = cmd.spawn().is_ok();
 
-        #[cfg(not(windows))]
-        let woke = false;
-
-        if !woke {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut cmd = Command::new(exe);
-            cmd.args(["serve", "--port", &self.port.to_string()])
+        #[cfg(windows)]
+        if !spawned {
+            let _ = Command::new("schtasks")
+                .args(["/Run", "/TN", POND_TASK_NAME])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(DETACHED_FLAGS);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("Failed to spawn pond relay: {e}"))?;
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(windows))]
+        if !spawned {
+            return Err("Failed to spawn pond relay process".to_string());
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);

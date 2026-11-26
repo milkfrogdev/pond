@@ -10,7 +10,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -21,8 +20,8 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::config::{
-    constant_time_eq, load_or_create_relay_token, random_hex, verify_hmac_hex, PairedBrowser,
-    PairedStore, PondPaths, PublicPairedBrowser,
+    constant_time_eq, load_or_create_relay_token, now_rfc3339_utc, now_unix_millis, random_hex,
+    verify_hmac_hex, PairedBrowser, PairedStore, PondPaths, PublicPairedBrowser,
 };
 use crate::protocol::{
     generate_pairing_code, normalize_pairing_code, ActivityEntry, CommandRequest, CommandResponse,
@@ -31,19 +30,19 @@ use crate::protocol::{
 };
 
 const MAX_PAIR_ATTEMPTS: u32 = 5;
-const PAIR_TTL_SECS: i64 = 600;
+const PAIR_TTL_SECS: u64 = 600;
 const ACTIVITY_CAP: usize = 100;
 
 struct PendingPair {
     code: String,
-    expires_at: DateTime<Utc>,
+    expires_at: Instant,
     failed_attempts: u32,
 }
 
 struct ConnectedBrowser {
     conn_id: String,
     info: ConnectedBrowserInfo,
-    last_active_at: DateTime<Utc>,
+    last_active_at: Instant,
     tx: mpsc::UnboundedSender<RelayToExt>,
 }
 
@@ -116,7 +115,7 @@ async fn handle_status(State(state): State<SharedRelay>) -> Json<StatusResponse>
 
     let mut pending = state.pending_pair.write().await;
     if let Some(p) = pending.as_ref() {
-        if Utc::now() > p.expires_at {
+        if Instant::now() > p.expires_at {
             *pending = None;
         }
     }
@@ -138,7 +137,7 @@ async fn handle_logs(State(state): State<SharedRelay>) -> Json<Vec<ActivityEntry
 
 async fn handle_pair_start(State(state): State<SharedRelay>) -> Json<PairStartResponse> {
     let code = generate_pairing_code();
-    let expires_at = Utc::now() + ChronoDuration::seconds(PAIR_TTL_SECS);
+    let expires_at = Instant::now() + Duration::from_secs(PAIR_TTL_SECS);
     *state.pending_pair.write().await = Some(PendingPair {
         code: code.clone(),
         expires_at,
@@ -146,7 +145,7 @@ async fn handle_pair_start(State(state): State<SharedRelay>) -> Json<PairStartRe
     });
     Json(PairStartResponse {
         code,
-        expires_in_secs: PAIR_TTL_SECS as u64,
+        expires_in_secs: PAIR_TTL_SECS,
     })
 }
 
@@ -200,7 +199,7 @@ async fn handle_cmd(
         };
         let picked = picked_id.and_then(|id| {
             let b = browsers.get_mut(&id)?;
-            b.last_active_at = Utc::now();
+            b.last_active_at = Instant::now();
             Some((id, b.tx.clone()))
         });
         match picked {
@@ -268,7 +267,7 @@ async fn handle_cmd(
 
     state
         .push_activity(ActivityEntry {
-            time: Local::now().format("%H:%M:%S").to_string(),
+            time: now_rfc3339_utc(),
             method: req.method,
             browser_id,
             ok: outcome.ok,
@@ -335,7 +334,7 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                if out_tx.send(RelayToExt::Ping { ts: Utc::now().timestamp_millis() }).is_err() {
+                if out_tx.send(RelayToExt::Ping { ts: now_unix_millis() }).is_err() {
                     break;
                 }
             }
@@ -399,7 +398,7 @@ async fn authenticate_first_frame(
                 });
                 return None;
             };
-            if Utc::now() > pending.expires_at {
+            if Instant::now() > pending.expires_at {
                 *pending_guard = None;
                 let _ = out_tx.send(RelayToExt::PairErr {
                     reason: "Pairing code expired. Run `pond pair` again.".to_string(),
@@ -420,16 +419,17 @@ async fn authenticate_first_frame(
             *pending_guard = None;
             drop(pending_guard);
 
-            let browser_id = format!("br-{}", &random_hex(6));
+            let browser_id = format!("br-{}", random_hex(6));
             let shared_secret = random_hex(32);
-            let now = Utc::now();
+            let now_str = now_rfc3339_utc();
+            let now_inst = Instant::now();
             let mut store = PairedStore::load(&state.paths.paired_browsers_path).unwrap_or_default();
             store.upsert(PairedBrowser {
                 browser_id: browser_id.clone(),
                 browser_name: browser_name.clone(),
                 shared_secret: shared_secret.clone(),
-                paired_at: now,
-                last_seen_at: now,
+                paired_at: now_str.clone(),
+                last_seen_at: now_str.clone(),
                 extension_version: extension_version.clone(),
             });
             let _ = store.save(&state.paths.paired_browsers_path);
@@ -446,9 +446,9 @@ async fn authenticate_first_frame(
                         browser_id: browser_id.clone(),
                         browser_name,
                         extension_version,
-                        connected_at: now,
+                        connected_at: now_str,
                     },
-                    last_active_at: now,
+                    last_active_at: now_inst,
                     tx: out_tx.clone(),
                 },
             );
@@ -476,8 +476,9 @@ async fn authenticate_first_frame(
                 });
                 return None;
             }
-            let now = Utc::now();
-            record.last_seen_at = now;
+            let now_str = now_rfc3339_utc();
+            let now_inst = Instant::now();
+            record.last_seen_at = now_str.clone();
             record.browser_name = browser_name.clone();
             record.extension_version = extension_version.clone();
             let _ = store.save(&state.paths.paired_browsers_path);
@@ -493,9 +494,9 @@ async fn authenticate_first_frame(
                         browser_id: browser_id.clone(),
                         browser_name,
                         extension_version,
-                        connected_at: now,
+                        connected_at: now_str,
                     },
-                    last_active_at: now,
+                    last_active_at: now_inst,
                     tx: out_tx.clone(),
                 },
             );

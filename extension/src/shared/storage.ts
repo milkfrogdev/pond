@@ -8,6 +8,7 @@ import type {
 export const DEFAULT_SETTINGS: PondSettings = {
   relayPort: 19816,
   theme: "auto",
+  locale: "auto",
   groupColor: "green",
   autoCollapseGroup: true,
   idleMinutes: 10,
@@ -27,23 +28,23 @@ const PREVIEW_MOCK_STATUS: PondRuntimeStatus = {
   connectionState: "connected",
   paired: true,
   browserId: "br-8f3c21a9",
-  browserName: "Chrome 日常窗口",
+  browserName: "Google Chrome",
   relayPort: 19816,
   tabs: [
     {
       tabId: 104,
-      session: "pond-flow",
-      title: "Google Flow - AI Creative Studio",
-      url: "https://flow.google.com/project/aab440ad-afbd-4283-8f5e-bb72c929dfc2",
+      session: "docs-research",
+      title: "Vite — Next Generation Frontend Tooling",
+      url: "https://vite.dev/guide/",
       adopted: false,
       handoffActive: false,
       lastUsedAt: Date.now() - 18_000,
     },
     {
       tabId: 118,
-      session: "offerline-check",
-      title: "OfferLine 求职进度台",
-      url: "http://127.0.0.1:8080/board",
+      session: "local-dev",
+      title: "Local Dev Preview",
+      url: "http://127.0.0.1:5173/dashboard",
       adopted: true,
       handoffActive: false,
       lastUsedAt: Date.now() - 94_000,
@@ -54,38 +55,48 @@ const PREVIEW_MOCK_STATUS: PondRuntimeStatus = {
 let previewSettings: PondSettings = { ...DEFAULT_SETTINGS };
 let previewCreds: PairingCredentials | null = {
   browserId: "br-8f3c21a9",
-  browserName: "Chrome 日常窗口",
+  browserName: "Google Chrome",
   sharedSecret: "preview-only-placeholder",
 };
 let previewLogs: ActivityLogItem[] = [
   {
     id: "log-a",
     time: "17:18:42",
-    action: "Google Flow 出图并保存",
-    host: "flow.google.com",
+    action: "navigate",
+    host: "vite.dev",
     ok: true,
-    durationMs: 4690,
+    durationMs: 410,
   },
   {
     id: "log-b",
     time: "17:16:05",
-    action: "提取交互元素结构",
-    host: "flow.google.com",
+    action: "snapshot",
+    host: "github.com",
     ok: true,
     durationMs: 18,
   },
   {
     id: "log-c",
     time: "17:04:19",
-    action: "接管当前标签页",
-    host: "127.0.0.1:8080",
+    action: "tabs_adopt",
+    host: "127.0.0.1:5173",
     ok: true,
     durationMs: 34,
   },
 ];
 
 export async function loadSettings(): Promise<PondSettings> {
-  if (!hasChromeStorage()) return { ...previewSettings };
+  if (!hasChromeStorage()) {
+    const out = { ...previewSettings };
+    if (typeof window !== "undefined") {
+      const q = new URLSearchParams(window.location.search);
+      const t = q.get("theme");
+      if (t === "light" || t === "dark" || t === "auto") out.theme = t;
+      const l = q.get("lang");
+      if (l === "zh" || l === "en" || l === "auto") out.locale = l;
+    }
+    return out;
+  }
   const data = await chrome.storage.local.get(KEYS.SETTINGS);
   const stored = (data[KEYS.SETTINGS] ?? {}) as Partial<PondSettings>;
   return { ...DEFAULT_SETTINGS, ...stored };
@@ -145,7 +156,6 @@ export async function sendRuntimeMessage<T>(payload: Record<string, unknown>): P
   if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
     return (await chrome.runtime.sendMessage(payload)) as T;
   }
-  // Preview simulation path when opened directly outside extension context
   if (payload.type === "get_status") {
     return {
       ...PREVIEW_MOCK_STATUS,
@@ -161,7 +171,7 @@ export async function sendRuntimeMessage<T>(payload: Record<string, unknown>): P
   if (payload.type === "pair_with_code") {
     previewCreds = {
       browserId: "br-8f3c21a9",
-      browserName: "Chrome 日常窗口",
+      browserName: "Google Chrome",
       sharedSecret: "preview-only-placeholder",
     };
     return { ok: true } as T;

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-windows:
+    name: Rust CLI & Relay (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli -> target
+      - name: Run cargo test
+        run: cargo test --manifest-path cli/Cargo.toml --locked
+      - name: Run clippy
+        run: cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --manifest-path cli/Cargo.toml --locked
+
+  extension:
+    name: Browser Extension (MV3)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        working-directory: extension
+        run: pnpm run typecheck
+      - name: Unit tests
+        working-directory: extension
+        run: pnpm test
+      - name: Production build & store package
+        working-directory: extension
+        run: pnpm run build && pnpm run pack:store

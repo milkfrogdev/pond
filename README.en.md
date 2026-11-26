@@ -1,54 +1,184 @@
-# Pond
+<p align="center">
+  <img src="extension/public/icons/icon-128.png" width="72" height="72" alt="Pond icon" />
+</p>
 
-> [中文文档](README.md)
+<h1 align="center">Pond</h1>
 
-Connect your everyday Chromium browser—tabs, active logins, and web workflows—directly to local AI agents via a single native binary and a Manifest V3 extension.
+<p align="center">
+  <strong>Local-first pure-CDP AI browser bridge for your daily Chrome & Edge</strong><br/>
+  Single-binary Rust relay + Concurrent stdio MCP server + MV3 Extension
+</p>
 
-Pond consists of two self-contained components with zero cloud relay or telemetry:
-* **`pond.exe`**: A single Rust binary providing the local HTTP/WebSocket relay (`127.0.0.1:19816`), a token-lean CLI, a standard stdio MCP server, client config installers, and a built-in Google Flow image generation workflow.
-* **Pond Browser Extension**: A Chrome Web Store & Microsoft Edge Add-ons compliant MV3 extension using `chrome.debugger`, explicit one-time pairing codes, HMAC-SHA256 reconnect authentication, collapsible `"Pond"` tab groups, and interactive human handoff cards.
+<p align="center">
+  <a href="README.md">中文文档</a> |
+  <a href="#quick-start">Quick Start</a> |
+  <a href="#architecture">Architecture</a> |
+  <a href="#security--verification">Security</a> |
+  <a href="docs/privacy-policy.md">Privacy Policy</a> |
+  <a href="SECURITY.md">Security Policy</a>
+</p>
+
+---
+
+## Why Pond
+
+Connecting local AI agents (Antigravity, Codex, Claude Code, Cursor) to websites you actually use usually hits two walls:
+
+- **Isolated headless browsers (Playwright, etc.)** start clean with no sessions, forcing repeated logins, SSO, and 2FA on internal dashboards and tools.
+- **Built-in remote debugging switches** (especially since Chrome 136 restricted remote debugging on the default profile) reset on browser restart or require clicking repetitive authorization dialogs.
+
+Pond bridges your existing Chrome or Edge session cleanly: pair the extension once using an 8-character local code, and the extension stays authenticated to your local Rust relay over `127.0.0.1` via HMAC-SHA256. Agent tabs live neatly inside a collapsible **Pond** tab group, and whenever a page needs login, 2FA, or CAPTCHA, Pond pauses and displays an inline handoff card so you can step in and resume with one click.
+
+> **Platform status**: Currently built and thoroughly verified for **Windows (Chrome / Edge)** with native Task Scheduler integration (zero PowerShell hidden-window or VBS wrappers). macOS / Linux background daemon support is on the roadmap; foreground `pond serve` works manually.
+
+---
+
+## Comparison
+
+| Capability | Pond | Playwright MCP | Chrome DevTools MCP |
+| --- | --- | --- | --- |
+| Reuse daily logins & cookies | Yes, directly in your daily browser | Isolated clean profile | Requires manual debugging toggle |
+| Persist across restarts | One-time 8-char pair code + HMAC | No auth needed (no logins) | Must re-enable / re-approve |
+| Extension permission surface | Pure CDP (no `scripting` / `webNavigation`) | N/A | Requires debug flags |
+| Complex DOM support | Open Shadow DOM + nested same-origin `iframe` | Full | Low-level debug focus |
+| Human-in-the-loop handoff | Built-in Shadow DOM overlay + desktop alert | DIY | None built-in |
+| Runtime footprint | Single Rust binary (zero Node/Python runtime) | Node + bundled browser | Node + debug port |
+
+---
+
+## Architecture
+
+![Pond Architecture](docs/assets/pond-architecture.png)
+
+Key engineering choices:
+
+1. **Zero cloud relay or telemetry**: The local HTTP/WebSocket relay binds exclusively to `127.0.0.1:19816`.
+2. **Pure Chrome DevTools Protocol (MV3)**: Drops `chrome.scripting` and `webNavigation` completely. Snapshots, trusted inputs, file uploads (`DOM.setFileInputFiles`), and non-blocking JS dialog handling (`Page.handleJavaScriptDialog`) run cleanly over CDP 1.3 isolated worlds, with `chrome.storage.session` recovery across Service Worker idle cycles.
+3. **Built-in safety guards**: Dual-read coordinate stability + `elementFromPoint` occlusion checks prevent misclicks on modals or sticky bars; password inputs are masked as `[masked]`; user-adopted tabs are detached—never closed—on release.
+
+---
+
+## Extension Console & Popup (Light / Dark, EN / ZH)
+
+The UI auto-detects browser language and lets you switch between English / Chinese and Light / Dark / System themes at any time.
+
+| Console (Light / English) | Console (Dark / Chinese) |
+| :---: | :---: |
+| ![Pond Console Light](docs/assets/console-light.png) | ![Pond Console Dark](docs/assets/console-dark-zh.png) |
+
+| Popup (Light) | Popup (Dark) |
+| :---: | :---: |
+| <img src="docs/assets/popup-light.png" width="320" alt="Pond popup light" /> | <img src="docs/assets/popup-dark.png" width="320" alt="Pond popup dark" /> |
 
 ---
 
 ## Quick Start
 
-1. **Load or install the extension**:
-   * Install **Pond** from the Chrome Web Store / Edge Add-ons, or enable Developer Mode in `chrome://extensions` and load `extension/dist` unpacked.
-2. **Register Pond with your AI clients** (`antigravity`, `codex`, `claude`, `cursor`, or `all`):
-   ```powershell
-   .\cli\target\release\pond.exe install --agent antigravity codex
-   ```
-3. **Pair once**:
-   ```powershell
-   .\cli\target\release\pond.exe pair
-   ```
-   Paste the 8-character pairing code into the Pond extension popup. After pairing once, Pond reconnects automatically across browser and OS restarts without per-connection prompts.
+### 1. Install `pond.exe` (Windows)
+
+**Option A: One-line installer from GitHub Releases (verifies SHA256)**
+
+```powershell
+irm https://raw.githubusercontent.com/whiteboxlab/pond/main/scripts/install.ps1 | iex
+```
+
+**Option B: Build from source**
+
+```powershell
+cargo build --release --manifest-path cli\Cargo.toml
+.\scripts\install.ps1 -LocalBinary .\cli\target\release\pond.exe
+```
+
+### 2. Load the Browser Extension
+
+> Chrome Web Store and Microsoft Edge Add-ons listings are pending submission. Until published, download and unzip `pond-extension-*.zip` from [GitHub Releases](https://github.com/whiteboxlab/pond/releases) (or build `extension/dist` locally):
+
+1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
+2. Click **Load unpacked** and select the extracted folder.
+
+### 3. Configure AI Clients & Pair Once
+
+```powershell
+# Write MCP entries and register native Task Scheduler job `PondRelay`
+pond install --agent antigravity codex
+
+# Print an 8-character pairing code and paste it into the Pond extension popup
+pond pair
+
+# Verify paths, token, relay health, paired browser, and MCP entries
+pond doctor
+```
+
+Supported `--agent` targets: `antigravity`, `codex`, `claude`, `cursor`, or `all`. Run `pond uninstall` to revert MCP entries and unregister the relay task.
 
 ---
 
-## CLI & Built-in Google Flow Workflow
+## MCP Tools & CLI
+
+Pond exposes 7 focused browser tools over concurrent stdio MCP:
+
+- `pond_status`: Check relay health and connected browsers
+- `pond_tabs`: List, open, close, adopt an existing tab, or close a session group
+- `pond_navigate`: Navigate and wait for DOM or load readiness
+- `pond_snapshot`: Return a compact `@e1..@eN` outline piercing open Shadow DOM and nested same-origin iframes (`viewport_only`, `scope`, password masking)
+- `pond_act`: Execute `click`, `fill`, `select`, `press` (supports combos like `Control+K`), `hover`, `scroll`, `wait`, `eval`, `read`, `upload`, `back`, `forward`, `reload`, and `dialog`
+- `pond_screenshot`: Capture viewport or full-page PNG (automatically wakes collapsed background tabs and restores focus)
+- `pond_handoff`: Pause and display an interactive in-page Continue card for login/2FA/CAPTCHA
+
+CLI examples:
 
 ```powershell
 pond status
-pond open https://example.com --session demo
-pond snapshot --session demo
-pond click @e1 --session demo
-pond screenshot --out page.png --session demo
-
-# Built-in warm-session Google Flow generator (lossless local PNG/JPG export)
-pond flow status
-pond flow generate --prompt "A tiny ceramic frog on an oat-white desk, soft daylight" --aspect 16:9 --quality 1k --out frog.png
+pond doctor
+pond open https://vite.dev --session docs
+pond snapshot --session docs --viewport-only
+pond click @e3 --session docs
+pond fill "input[type=search]" "environment api" --session docs
+pond press Enter --session docs
+pond read --session docs --max-chars 4000
+pond select "#region" "China" --session demo
+pond upload "input[type=file]" .\report.pdf --session demo
+pond dialog --accept true --prompt-text "WhiteBox" --session demo
+pond screenshot --out .\shot.png --full-page --session docs
+pond handoff "Complete login then click Continue" --session demo
 ```
 
 ---
 
-## Security & Architecture
+## Security & Verification
 
-* **Localhost-only binding**: The relay listens strictly on `127.0.0.1`, rejects cross-origin HTTP requests (`Origin` header present), and requires a per-machine Bearer token (`~/.pond/relay.token`).
-* **Self-contained MV3 extension**: Zero `eval()`, zero `new Function()`, and zero remote script loading.
-* **Explicit tab ownership**: Internal browser schemes (`chrome://`, `edge://`, `file://`) are blocked; adopted user tabs are only detached on release rather than closed.
+- **Loopback-only**: HTTP and WebSocket servers listen strictly on `127.0.0.1`.
+- **CSRF & Bearer protection**: Every `/api/*` endpoint enforces a 256-bit local Bearer token (`~/.pond/relay.token`) and rejects requests carrying an `Origin` header (`403 Forbidden`).
+- **Authenticated WebSocket**: `/ws` rejects non-extension origins and performs per-connection challenge-response HMAC-SHA256 authentication.
+- **Internal scheme blocklist**: Explicitly blocks `chrome://`, `chrome-extension://`, `edge://`, `devtools://`, `file://`, `view-source:`, and `about:config`.
+- **Windows SmartScreen & reproducible builds**:
+  - Release binaries are compiled publicly on GitHub-hosted runners via [.github/workflows/release.yml](.github/workflows/release.yml) with `SHA256SUMS.txt` and GitHub Build Provenance Attestations.
+  - Because independent MIT releases are not yet signed with a paid EV certificate, Windows SmartScreen may show an "Unknown publisher" warning on first run. Verify with `Get-FileHash -Algorithm SHA256 pond.exe` against `SHA256SUMS.txt`, or compile locally from source.
+  - Background relay registration invokes `pond.exe serve --background` directly without `powershell -WindowStyle Hidden` or `.vbs` scripts.
 
-See [Privacy Policy](docs/privacy-policy.md) and [Store Listing Guide](docs/store-listing.md).
+See [SECURITY.md](SECURITY.md) and [Privacy Policy](docs/privacy-policy.md) for details.
+
+---
+
+## Development & E2E Test Suites
+
+```powershell
+# 1. Rust unit tests, strict Clippy, and release build
+cargo test --manifest-path cli\Cargo.toml
+cargo clippy --manifest-path cli\Cargo.toml --all-targets -- -D warnings
+cargo build --release --manifest-path cli\Cargo.toml
+
+# 2. Extension typecheck, unit tests, build, and store zip (Node 22+ & pnpm 10+)
+cd extension
+pnpm install
+pnpm run typecheck && pnpm test
+pnpm run build && pnpm run pack:store
+
+# 3. Live end-to-end regression suites (requires running relay + paired extension)
+cd ..
+node tests\e2e\run_local_suite.mjs      # 20 deterministic local fixture scenarios
+node tests\e2e\run_realworld_suite.mjs  # 12 real public website regression matrix
+```
 
 ---
 

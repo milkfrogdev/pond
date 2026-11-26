@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,7 +86,7 @@ pub struct ConnectedBrowserInfo {
     pub browser_id: String,
     pub browser_name: String,
     pub extension_version: String,
-    pub connected_at: DateTime<Utc>,
+    pub connected_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

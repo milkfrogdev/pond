@@ -1,3 +1,9 @@
+import {
+  applyStaticI18n,
+  getDict,
+  resolveEffectiveLocale,
+  type EffectiveLocale,
+} from "../shared/i18n";
 import { formatPairingCode, type PondRuntimeStatus } from "../shared/protocol";
 import { loadSettings, saveSettings, sendRuntimeMessage } from "../shared/storage";
 import { applyTheme, resolveEffectiveTheme } from "../shared/theme";
@@ -25,44 +31,49 @@ const MOON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" st
 const TAB_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>`;
 const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
+let activeLocale: EffectiveLocale = "zh";
 let unpairArmTimer: ReturnType<typeof setTimeout> | undefined;
 let unpairArmed = false;
 
 function resetUnpairArm(): void {
+  const d = getDict(activeLocale);
   unpairArmed = false;
   clearTimeout(unpairArmTimer);
   btnUnpair.classList.remove("is-arming");
-  btnUnpair.textContent = "解除配对";
+  btnUnpair.textContent = d.btnUnpair;
 }
 
 function syncThemeIcon(effective: "light" | "dark"): void {
+  const d = getDict(activeLocale);
   const isDark = effective === "dark";
   themeIconSlot.innerHTML = isDark ? SUN_SVG : MOON_SVG;
   themeIconSlot.classList.remove("theme-icon-swap");
   void themeIconSlot.offsetWidth;
   themeIconSlot.classList.add("theme-icon-swap");
-  btnTheme.dataset.tip = isDark ? "切换到浅色外观" : "切换到深色外观";
+  btnTheme.dataset.tip = isDark ? d.tipSwitchLight : d.tipSwitchDark;
 }
 
 function updatePill(status: PondRuntimeStatus): void {
+  const d = getDict(activeLocale);
   const labelEl = pillEl.querySelector(".status-label") as HTMLElement;
   pillEl.className = "status-pill";
   if (status.connectionState === "connected") {
     pillEl.classList.add("ok");
-    labelEl.textContent = "已连接";
+    labelEl.textContent = d.statusConnected;
   } else if (status.connectionState === "connecting") {
     pillEl.classList.add("warn");
-    labelEl.textContent = "连接中";
+    labelEl.textContent = d.statusConnecting;
   } else if (status.connectionState === "error") {
     pillEl.classList.add("bad");
-    labelEl.textContent = "未连通";
+    labelEl.textContent = d.statusError;
   } else {
     pillEl.classList.add("muted");
-    labelEl.textContent = status.paired ? "待重连" : "未配对";
+    labelEl.textContent = status.paired ? d.statusPending : d.statusUnpaired;
   }
 }
 
 function renderStatus(status: PondRuntimeStatus): void {
+  const d = getDict(activeLocale);
   updatePill(status);
 
   cardUnpaired.classList.toggle("hidden", status.paired);
@@ -76,7 +87,7 @@ function renderStatus(status: PondRuntimeStatus): void {
   if (status.tabs.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-line";
-    empty.textContent = "当前没有正在执行的标签页";
+    empty.textContent = d.emptyTabs;
     tabsListEl.appendChild(empty);
     return;
   }
@@ -92,18 +103,18 @@ function renderStatus(status: PondRuntimeStatus): void {
 
     const main = document.createElement("div");
     main.className = "row-main clickable";
-    main.dataset.tip = "点击切换到该标签页";
+    main.dataset.tip = d.tipFocusTab;
     main.onclick = async () => {
       await sendRuntimeMessage({ type: "focus_tab", tabId: tab.tabId });
     };
 
     const title = document.createElement("div");
     title.className = "row-title";
-    title.textContent = tab.title || tab.url || "未命名标签页";
+    title.textContent = tab.title || tab.url || d.untitledTab;
 
     const sub = document.createElement("div");
     sub.className = "row-sub";
-    let host = "本地会话";
+    let host: string = d.localSession;
     try {
       host = new URL(tab.url).host || host;
     } catch {
@@ -114,20 +125,20 @@ function renderStatus(status: PondRuntimeStatus): void {
     hostSpan.textContent = host;
     const tagSpan = document.createElement("span");
     tagSpan.className = tab.adopted ? "session-tag is-adopted" : "session-tag";
-    tagSpan.textContent = tab.adopted ? "已接管" : tab.session;
+    tagSpan.textContent = tab.adopted ? d.tagAdoptedShort : tab.session;
     sub.append(hostSpan, tagSpan);
     main.append(title, sub);
 
     const releaseBtn = document.createElement("button");
     releaseBtn.type = "button";
     releaseBtn.className = "btn btn-secondary btn-sm";
-    releaseBtn.textContent = tab.adopted ? "释放" : "关闭";
+    releaseBtn.textContent = tab.adopted ? d.btnRelease : d.btnClose;
     releaseBtn.onclick = async () => {
       try {
         await sendRuntimeMessage({ type: "release_tab", tabId: tab.tabId, close: !tab.adopted });
         await refresh();
       } catch (err) {
-        showToast(err instanceof Error ? err.message : "操作失败", true);
+        showToast(err instanceof Error ? err.message : d.toastOpFail, true);
       }
     };
 
@@ -150,9 +161,10 @@ inputCode.addEventListener("input", () => {
 
 formPair.addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  const d = getDict(activeLocale);
   const code = inputCode.value.trim();
   if (code.length < 8) {
-    showToast("请输入完整 8 位配对码", true);
+    showToast(d.toastEnterCode, true);
     return;
   }
   const res = await sendRuntimeMessage<{ ok: boolean; error?: string }>({
@@ -160,11 +172,11 @@ formPair.addEventListener("submit", async (ev) => {
     code,
   });
   if (!res.ok) {
-    showToast(res.error || "配对失败", true);
+    showToast(res.error || d.toastPairFail, true);
     return;
   }
   inputCode.value = "";
-  showToast("配对成功");
+  showToast(d.toastPairOk);
   await refresh();
 });
 
@@ -186,55 +198,61 @@ btnOptions.addEventListener("click", () => {
 });
 
 btnReconnect.addEventListener("click", async () => {
+  const d = getDict(activeLocale);
   await sendRuntimeMessage({ type: "reconnect" });
-  showToast("已发起重连");
+  showToast(d.toastReconnecting);
   await refresh();
 });
 
 btnAdopt.addEventListener("click", async () => {
+  const d = getDict(activeLocale);
   const res = await sendRuntimeMessage<{ ok: boolean; error?: string }>({ type: "adopt_active_tab" });
   if (!res.ok) {
-    showToast(res.error || "接管失败", true);
+    showToast(res.error || d.toastAdoptFail, true);
     return;
   }
-  showToast("已接管当前标签页");
+  showToast(d.toastAdoptOk);
   await refresh();
 });
 
 btnCopyPair?.addEventListener("click", async () => {
+  const d = getDict(activeLocale);
   try {
     await navigator.clipboard.writeText("pond pair");
     const orig = btnCopyPair.innerHTML;
     btnCopyPair.classList.add("is-copied");
-    btnCopyPair.innerHTML = `${CHECK_SVG}<span>已复制</span>`;
-    showToast("已复制配对命令");
+    btnCopyPair.innerHTML = `${CHECK_SVG}<span>${d.btnCopied}</span>`;
+    showToast(d.toastCopiedPair);
     setTimeout(() => {
       btnCopyPair.classList.remove("is-copied");
       btnCopyPair.innerHTML = orig;
     }, 1500);
   } catch {
-    showToast("复制失败，请手动输入 pond pair", true);
+    showToast(d.toastCopyFail, true);
   }
 });
 
 btnUnpair.addEventListener("click", async () => {
+  const d = getDict(activeLocale);
   if (!unpairArmed) {
     unpairArmed = true;
     btnUnpair.classList.add("is-arming");
-    btnUnpair.textContent = "确认解除？";
+    btnUnpair.textContent = d.btnUnpairConfirm;
     clearTimeout(unpairArmTimer);
     unpairArmTimer = setTimeout(resetUnpairArm, 3000);
     return;
   }
   resetUnpairArm();
   await sendRuntimeMessage({ type: "unpair" });
-  showToast("已解除配对");
+  showToast(d.toastUnpaired);
   await refresh();
 });
 
 async function boot(): Promise<void> {
   initTooltips();
   const s = await loadSettings();
+  activeLocale = resolveEffectiveLocale(s.locale);
+  applyStaticI18n(activeLocale);
   const effective = applyTheme(s.theme);
   syncThemeIcon(effective);
   await refresh();

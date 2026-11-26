@@ -53,6 +53,50 @@ pub fn agent_config_path(target: AgentTarget) -> Result<PathBuf, String> {
     })
 }
 
+pub fn inspect_agent_mcp_entry(target: AgentTarget) -> (PathBuf, bool, Option<String>) {
+    let Ok(path) = agent_config_path(target) else {
+        return (PathBuf::new(), false, None);
+    };
+    if !path.is_file() {
+        return (path, false, None);
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (path, false, None);
+    };
+    match target {
+        AgentTarget::Codex => {
+            if let Ok(doc) = raw.parse::<DocumentMut>() {
+                let cmd = doc
+                    .get("mcp_servers")
+                    .and_then(|v| v.as_table())
+                    .and_then(|t| t.get("pond"))
+                    .and_then(|v| v.as_table())
+                    .and_then(|t| t.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let configured = cmd.is_some();
+                return (path, configured, cmd);
+            }
+            (path, false, None)
+        }
+        AgentTarget::Antigravity | AgentTarget::Claude | AgentTarget::Cursor => {
+            if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+                let cmd = root
+                    .get("mcpServers")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("pond"))
+                    .and_then(|v| v.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let configured = cmd.is_some();
+                return (path, configured, cmd);
+            }
+            (path, false, None)
+        }
+        AgentTarget::All => (path, false, None),
+    }
+}
+
 pub fn upsert_json_mcp(
     path: &Path,
     exe_path: &Path,
@@ -180,21 +224,22 @@ pub fn remove_codex_toml(path: &Path) -> Result<bool, String> {
     Ok(removed)
 }
 
-pub fn install_for_targets(targets: &[AgentTarget], exe_path: &Path, port: u16) -> Result<Vec<String>, String> {
-    let custom_home = std::env::var("POND_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+pub fn install_for_targets(
+    targets: &[AgentTarget],
+    exe_path: &Path,
+    port: u16,
+    custom_home: Option<&str>,
+) -> Result<Vec<String>, String> {
     let mut updated = Vec::new();
     for &target in targets {
         for sub in target.expand() {
             let cfg_path = agent_config_path(sub)?;
             match sub {
                 AgentTarget::Codex => {
-                    upsert_codex_toml(&cfg_path, exe_path, port, custom_home.as_deref())?
+                    upsert_codex_toml(&cfg_path, exe_path, port, custom_home)?
                 }
                 AgentTarget::Antigravity | AgentTarget::Claude | AgentTarget::Cursor => {
-                    upsert_json_mcp(&cfg_path, exe_path, port, custom_home.as_deref())?;
+                    upsert_json_mcp(&cfg_path, exe_path, port, custom_home)?;
                 }
                 AgentTarget::All => {}
             }
@@ -228,50 +273,80 @@ pub fn legacy_vbs_launcher_path(paths: &PondPaths) -> PathBuf {
     paths.home_dir.join("pond-relay.vbs")
 }
 
-pub fn render_hidden_ps_command(exe_path: &Path, port: u16, custom_pond_home: Option<&str>) -> String {
-    let escaped_exe = exe_path.to_string_lossy().replace('\'', "''");
-    let env_prefix = match custom_pond_home.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(home) => format!("$env:POND_HOME='{}'; ", home.replace('\'', "''")),
-        None => String::new(),
-    };
-    format!(
-        "{env_prefix}& '{escaped_exe}' serve --port {port}"
-    )
+/// Build direct `pond.exe` command arguments for Windows Task Scheduler without
+/// wrapping through `powershell.exe -WindowStyle Hidden` or `.vbs` scripts.
+pub fn render_direct_relay_args(port: u16, custom_pond_home: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(home) = custom_pond_home.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("--home \"{}\"", home.replace('"', "")));
+    }
+    parts.push(format!("serve --port {port} --background"));
+    parts.join(" ")
 }
 
 #[cfg(windows)]
-pub fn install_windows_relay_task(paths: &PondPaths, exe_path: &Path, port: u16) -> Result<(), String> {
+pub fn is_windows_relay_task_installed() -> bool {
+    Command::new("schtasks")
+        .args(["/Query", "/TN", RELAY_TASK_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_relay_task_installed() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn install_windows_relay_task(
+    paths: &PondPaths,
+    exe_path: &Path,
+    port: u16,
+    custom_home: Option<&str>,
+) -> Result<(), String> {
     paths.ensure_dir().map_err(|e| e.to_string())?;
     let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
-    let custom_home = std::env::var("POND_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let inner = render_hidden_ps_command(exe_path, port, custom_home.as_deref());
-    let escaped_inner = inner.replace('"', "`\"");
-    let task_arg = format!("-NoProfile -WindowStyle Hidden -Command \"{escaped_inner}\"");
-    let escaped_arg = task_arg.replace('\'', "''");
-    let ps_cmd = format!(
-        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{escaped_arg}'; \
-         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
-         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; \
-         Register-ScheduledTask -TaskName '{RELAY_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null"
-    );
 
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_cmd])
+    let direct_args = render_direct_relay_args(port, custom_home);
+    let tr_cmd = format!("\"{}\" {}", exe_path.to_string_lossy(), direct_args);
+
+    let out = Command::new("schtasks")
+        .args([
+            "/Create",
+            "/F",
+            "/SC",
+            "ONLOGON",
+            "/TN",
+            RELAY_TASK_NAME,
+            "/TR",
+            &tr_cmd,
+        ])
         .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("Failed to run powershell for task registration: {e}"))?;
-    if !status.success() {
-        return Err(format!("Register-ScheduledTask failed with exit status {status}"));
+        .output()
+        .map_err(|e| format!("Failed to invoke schtasks: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("schtasks /Create failed: {stderr}"));
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn install_windows_relay_task(_paths: &PondPaths, _exe_path: &Path, _port: u16) -> Result<(), String> {
-    Ok(())
+pub fn install_windows_relay_task(
+    _paths: &PondPaths,
+    _exe_path: &Path,
+    _port: u16,
+    _custom_home: Option<&str>,
+) -> Result<(), String> {
+    Err(
+        "Automatic background service installation is currently supported on Windows only. \
+         On macOS/Linux, run `pond serve` directly or manage it with launchd/systemd."
+            .to_string(),
+    )
 }
 
 #[cfg(windows)]
@@ -291,18 +366,16 @@ pub fn start_windows_relay_task() -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn start_windows_relay_task() -> Result<(), String> {
-    Ok(())
+    Err("Scheduled task start is only available on Windows.".to_string())
 }
 
 #[cfg(windows)]
 pub fn uninstall_windows_relay_task(paths: &PondPaths) -> Result<(), String> {
-    let _ = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Unregister-ScheduledTask -TaskName '{RELAY_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"),
-        ])
+    let _ = Command::new("schtasks")
+        .args(["/Delete", "/F", "/TN", RELAY_TASK_NAME])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
     Ok(())
@@ -360,5 +433,15 @@ mod tests {
         assert!(after.contains("# keep this comment"));
         assert!(after.contains("[mcp_servers.node_repl]"));
         assert!(!after.contains("[mcp_servers.pond]"));
+    }
+
+    #[test]
+    fn direct_relay_args_avoid_powershell_or_vbs() {
+        let plain = render_direct_relay_args(19816, None);
+        assert_eq!(plain, "serve --port 19816 --background");
+        assert!(!plain.to_lowercase().contains("powershell"));
+
+        let custom = render_direct_relay_args(19900, Some(r"D:\data\pond"));
+        assert_eq!(custom, "--home \"D:\\data\\pond\" serve --port 19900 --background");
     }
 }

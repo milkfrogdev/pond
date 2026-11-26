@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli -> target
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Test & build Rust binary
+        shell: pwsh
+        run: |
+          cargo test --manifest-path cli/Cargo.toml --locked
+          cargo build --release --manifest-path cli/Cargo.toml --locked
+
+      - name: Test & package browser extension
+        working-directory: extension
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
+          pnpm run pack:store
+
+      - name: Stage release artifacts & SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.1.0-dev" }
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item cli/target/release/pond.exe "dist-release/pond-windows-x64.exe"
+          Copy-Item release/pond-extension-store.zip "dist-release/pond-extension-$tag.zip"
+          Copy-Item scripts/install.ps1 "dist-release/install.ps1"
+          $lines = Get-ChildItem dist-release -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          Set-Content -Path "dist-release/SHA256SUMS.txt" -Value $lines -Encoding ascii
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/pond-windows-x64.exe
+            dist-release/pond-extension-*.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true

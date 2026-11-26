@@ -12,13 +12,11 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8", features = ["ws", "json"] }
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }

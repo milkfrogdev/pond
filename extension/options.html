@@ -35,7 +35,7 @@
                   <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
                 </svg>
               </span>
-              <span class="nav-label">连接与配对</span>
+              <span class="nav-label" data-i18n="navConnection">连接与配对</span>
             </button>
             <button type="button" class="nav-item" data-nav="tabs">
               <span class="nav-ico" aria-hidden="true">
@@ -44,7 +44,7 @@
                   <path d="M3 9h18" />
                 </svg>
               </span>
-              <span class="nav-label">托管标签页</span>
+              <span class="nav-label" data-i18n="navTabs">托管标签页</span>
               <span id="nav-tab-count" class="nav-count tabular">0</span>
             </button>
             <button type="button" class="nav-item" data-nav="preferences">
@@ -61,7 +61,7 @@
                   <line x1="17" y1="16" x2="23" y2="16" />
                 </svg>
               </span>
-              <span class="nav-label">偏好设置</span>
+              <span class="nav-label" data-i18n="navPreferences">偏好设置</span>
             </button>
             <button type="button" class="nav-item" data-nav="logs">
               <span class="nav-ico" aria-hidden="true">
@@ -70,7 +70,7 @@
                   <polyline points="12 6 12 12 16 14" />
                 </svg>
               </span>
-              <span class="nav-label">活动记录</span>
+              <span class="nav-label" data-i18n="navLogs">活动记录</span>
               <span id="nav-log-count" class="nav-count tabular">0</span>
             </button>
           </nav>
@@ -79,22 +79,22 @@
         <div class="sidebar-foot">
           <div id="opt-side-status" class="side-status">
             <span class="side-dot" aria-hidden="true"></span>
-            <span id="opt-side-status-text">等待连接</span>
+            <span id="opt-side-status-text" data-i18n="sideUnpaired">等待输入配对码</span>
           </div>
-          <div class="theme-rail" role="group" aria-label="界面外观">
+          <div class="theme-rail" role="group" aria-label="Appearance">
             <span id="theme-rail-thumb" class="theme-rail-thumb" aria-hidden="true"></span>
-            <button type="button" class="theme-rail-btn" data-quick-theme="light" data-tip="浅色外观" aria-label="浅色外观">
+            <button type="button" class="theme-rail-btn" data-quick-theme="light" data-i18n-tip="tipThemeLight" data-tip="浅色外观" aria-label="浅色外观">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" />
                 <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
               </svg>
             </button>
-            <button type="button" class="theme-rail-btn" data-quick-theme="dark" data-tip="深色外观" aria-label="深色外观">
+            <button type="button" class="theme-rail-btn" data-quick-theme="dark" data-i18n-tip="tipThemeDark" data-tip="深色外观" aria-label="深色外观">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
               </svg>
             </button>
-            <button type="button" class="theme-rail-btn" data-quick-theme="auto" data-tip="跟随系统" aria-label="跟随系统">
+            <button type="button" class="theme-rail-btn" data-quick-theme="auto" data-i18n-tip="tipThemeAuto" data-tip="跟随系统" aria-label="跟随系统">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="20" height="14" rx="2" />
                 <line x1="8" y1="21" x2="16" y2="21" />
@@ -108,10 +108,10 @@
       <main class="main-area">
         <div class="main-canvas">
           <div class="page-head">
-            <h1 id="page-title" class="page-title">连接与配对</h1>
+            <h1 id="page-title" class="page-title" data-i18n="navConnection">连接与配对</h1>
             <span id="opt-conn-pill" class="status-pill muted">
               <span class="status-dot" aria-hidden="true"></span>
-              <span class="status-label">未连接</span>
+              <span class="status-label" data-i18n="statusUnpaired">未配对</span>
               <span class="status-sep" aria-hidden="true"></span>
               <span id="opt-pill-port" class="status-meta tabular">19816</span>
             </span>
@@ -121,79 +121,79 @@
             <div class="col-stack">
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">本地中继与配对码</h2>
+                  <h2 class="card-title" data-i18n="cardRelayPairTitle">本地中继与配对码</h2>
                   <button id="opt-btn-reconnect" type="button" class="btn-subtle">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <polyline points="23 4 23 10 17 10" />
                       <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
                     </svg>
-                    <span>测试重连</span>
+                    <span data-i18n="btnTestReconnect">测试重连</span>
                   </button>
                 </div>
                 <div class="kv-strip">
                   <div class="kv-cell">
-                    <div class="kv-label">当前实例</div>
-                    <div id="opt-pair-state" class="kv-value">未配对</div>
+                    <div class="kv-label" data-i18n="kvInstance">当前实例</div>
+                    <div id="opt-pair-state" class="kv-value" data-i18n="statusUnpaired">未配对</div>
                   </div>
                   <div class="kv-cell">
-                    <div class="kv-label">本地中继地址</div>
+                    <div class="kv-label" data-i18n="kvRelayAddr">本地中继地址</div>
                     <div id="opt-port-val" class="kv-value tabular mono-val">127.0.0.1:19816</div>
                   </div>
                 </div>
                 <div class="card-body">
                   <form id="opt-form-pair" class="pair-form">
-                    <input id="opt-input-code" type="text" class="field-input code-input" maxlength="9" placeholder="输入终端生成的 8 位配对码" autocomplete="off" />
-                    <button type="submit" class="btn btn-primary">配对连接</button>
-                    <button id="opt-btn-unpair" type="button" class="btn btn-danger-ghost hidden">解除配对</button>
+                    <input id="opt-input-code" type="text" class="field-input code-input" maxlength="9" data-i18n-placeholder="placeholderPairLong" placeholder="输入终端生成的 8 位配对码" autocomplete="off" />
+                    <button type="submit" class="btn btn-primary" data-i18n="btnPair">配对连接</button>
+                    <button id="opt-btn-unpair" type="button" class="btn btn-danger-ghost hidden" data-i18n="btnUnpair">解除配对</button>
                   </form>
                 </div>
               </div>
 
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">终端配对与安装命令</h2>
-                  <span class="card-note">本地 CLI</span>
+                  <h2 class="card-title" data-i18n="cardCliTitle">终端配对与安装命令</h2>
+                  <span class="card-note" data-i18n="cardCliNote">本地 CLI</span>
                 </div>
                 <div class="row-list">
                   <div class="cmd-row">
                     <div class="cmd-meta">
-                      <div class="setting-label">生成配对码</div>
+                      <div class="setting-label" data-i18n="cmdPairLabel">生成配对码</div>
                       <div class="cmd-code">pond pair</div>
                     </div>
-                    <button type="button" class="btn-subtle copy-btn" data-copy="pond pair" data-tip="复制命令">
+                    <button type="button" class="btn-subtle copy-btn" data-copy="pond pair" data-i18n-tip="tipCopyCmd" data-tip="复制命令">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="9" y="9" width="13" height="13" rx="2" />
                         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                       </svg>
-                      <span>复制</span>
+                      <span data-i18n="btnCopy">复制</span>
                     </button>
                   </div>
 
                   <div class="cmd-row">
                     <div class="cmd-meta">
-                      <div class="setting-label">接入 AI 客户端与 MCP</div>
+                      <div class="setting-label" data-i18n="cmdInstallLabel">接入 AI 客户端与 MCP</div>
                       <div class="cmd-code">pond install --agent antigravity codex</div>
                     </div>
-                    <button type="button" class="btn-subtle copy-btn" data-copy="pond install --agent antigravity codex" data-tip="复制命令">
+                    <button type="button" class="btn-subtle copy-btn" data-copy="pond install --agent antigravity codex" data-i18n-tip="tipCopyCmd" data-tip="复制命令">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="9" y="9" width="13" height="13" rx="2" />
                         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                       </svg>
-                      <span>复制</span>
+                      <span data-i18n="btnCopy">复制</span>
                     </button>
                   </div>
 
                   <div class="cmd-row">
                     <div class="cmd-meta">
-                      <div class="setting-label">注册开机后台守护中继</div>
-                      <div class="cmd-code">pond relay install</div>
+                      <div class="setting-label" data-i18n="cmdDoctorLabel">自检本机环境与通道</div>
+                      <div class="cmd-code">pond doctor</div>
                     </div>
-                    <button type="button" class="btn-subtle copy-btn" data-copy="pond relay install" data-tip="复制命令">
+                    <button type="button" class="btn-subtle copy-btn" data-copy="pond doctor" data-i18n-tip="tipCopyCmd" data-tip="复制命令">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="9" y="9" width="13" height="13" rx="2" />
                         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                       </svg>
-                      <span>复制</span>
+                      <span data-i18n="btnCopy">复制</span>
                     </button>
                   </div>
                 </div>
@@ -203,15 +203,15 @@
             <div class="col-stack">
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">实时概况</h2>
+                  <h2 class="card-title" data-i18n="cardSummaryTitle">实时概况</h2>
                 </div>
                 <div class="row-list">
                   <div class="summary-row">
-                    <span class="summary-label">通道安全</span>
-                    <span id="opt-sum-channel" class="summary-val">本地回环 HMAC 鉴权</span>
+                    <span class="summary-label" data-i18n="sumChannelLabel">通道安全</span>
+                    <span id="opt-sum-channel" class="summary-val" data-i18n="sumChannelVal">本地回环 HMAC 鉴权</span>
                   </div>
                   <div class="summary-row">
-                    <span class="summary-label">托管标签页</span>
+                    <span class="summary-label" data-i18n="sumTabsLabel">托管标签页</span>
                     <button type="button" class="summary-link" data-jump="tabs">
                       <span id="opt-sum-tabs" class="tabular">0 个</span>
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -220,7 +220,7 @@
                     </button>
                   </div>
                   <div class="summary-row">
-                    <span class="summary-label">操作流水</span>
+                    <span class="summary-label" data-i18n="sumLogsLabel">操作流水</span>
                     <button type="button" class="summary-link" data-jump="logs">
                       <span id="opt-sum-logs" class="tabular">0 条</span>
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -229,36 +229,36 @@
                     </button>
                   </div>
                   <div class="summary-row">
-                    <span class="summary-label">扩展版本</span>
-                    <span class="summary-val tabular mono-val">0.1.0</span>
+                    <span class="summary-label" data-i18n="sumVersionLabel">扩展版本</span>
+                    <span id="opt-ext-version" class="summary-val tabular mono-val">0.1.0</span>
                   </div>
                 </div>
               </div>
 
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">配对流程</h2>
+                  <h2 class="card-title" data-i18n="cardFlowTitle">配对流程</h2>
                 </div>
                 <div class="row-list">
                   <div class="step-row">
                     <span class="step-num tabular">1</span>
                     <div>
-                      <div class="setting-label">终端获取一次性配对码</div>
-                      <div class="setting-desc">本地生成 8 位字母数字验证码，有效期 10 分钟</div>
+                      <div class="setting-label" data-i18n="step1Title">终端获取一次性配对码</div>
+                      <div class="setting-desc" data-i18n="step1Desc">本地生成 8 位字母数字验证码，有效期 10 分钟</div>
                     </div>
                   </div>
                   <div class="step-row">
                     <span class="step-num tabular">2</span>
                     <div>
-                      <div class="setting-label">协商共享密钥并持久连接</div>
-                      <div class="setting-desc">绑定后断线自动重连，无需每次重启浏览器</div>
+                      <div class="setting-label" data-i18n="step2Title">协商共享密钥并持久连接</div>
+                      <div class="setting-desc" data-i18n="step2Desc">绑定后断线自动重连，无需每次重启浏览器</div>
                     </div>
                   </div>
                   <div class="step-row">
                     <span class="step-num tabular">3</span>
                     <div>
-                      <div class="setting-label">隔离在独立标签组运行</div>
-                      <div class="setting-desc">网页会话集中归入 Pond 分组，随时可接管或关闭</div>
+                      <div class="setting-label" data-i18n="step3Title">隔离在独立标签组运行</div>
+                      <div class="setting-desc" data-i18n="step3Desc">网页会话集中归入 Pond 分组，随时可接管或关闭</div>
                     </div>
                   </div>
                 </div>
@@ -269,32 +269,32 @@
           <section id="panel-tabs" class="panel-stack hidden">
             <div class="stat-strip">
               <div class="stat-card">
-                <div class="stat-label">托管标签总数</div>
+                <div class="stat-label" data-i18n="statTabsTotal">托管标签总数</div>
                 <div id="stat-tabs-total" class="stat-value tabular">0</div>
               </div>
               <div class="stat-card">
-                <div class="stat-label">自动会话页</div>
+                <div class="stat-label" data-i18n="statTabsAuto">自动会话页</div>
                 <div id="stat-tabs-auto" class="stat-value tabular">0</div>
               </div>
               <div class="stat-card">
-                <div class="stat-label">接管个人页</div>
+                <div class="stat-label" data-i18n="statTabsAdopted">接管个人页</div>
                 <div id="stat-tabs-adopted" class="stat-value tabular">0</div>
               </div>
             </div>
 
             <div class="card">
               <div class="card-head">
-                <h2 class="card-title">当前由 Pond 管理的标签页</h2>
+                <h2 class="card-title" data-i18n="cardManagedTabsTitle">当前由 Pond 管理的标签页</h2>
                 <button id="opt-btn-refresh-tabs" type="button" class="btn-subtle">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="23 4 23 10 17 10" />
                     <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
                   </svg>
-                  <span>刷新</span>
+                  <span data-i18n="btnRefresh">刷新</span>
                 </button>
               </div>
               <div id="opt-tabs-list" class="row-list">
-                <div class="empty-line">当前没有正在执行的标签页</div>
+                <div class="empty-line" data-i18n="emptyTabs">当前没有正在执行的标签页</div>
               </div>
             </div>
           </section>
@@ -302,62 +302,62 @@
           <section id="panel-preferences" class="workbench-grid hidden">
             <div class="card">
               <div class="card-head">
-                <h2 class="card-title">中继与标签组策略</h2>
+                <h2 class="card-title" data-i18n="cardPolicyTitle">中继与标签组策略</h2>
               </div>
               <div class="row-list">
                 <div class="setting-row">
                   <div>
-                    <div class="setting-label">本地中继端口</div>
-                    <div class="setting-desc">默认 19816，须与客户端本地服务端口一致</div>
+                    <div class="setting-label" data-i18n="setPortLabel">本地中继端口</div>
+                    <div class="setting-desc" data-i18n="setPortDesc">默认 19816，须与客户端本地服务端口一致</div>
                   </div>
                   <div class="port-control">
                     <input id="opt-input-port" type="number" min="1024" max="65535" class="field-input tabular" />
-                    <button id="opt-btn-save-port" type="button" class="btn btn-primary">保存</button>
+                    <button id="opt-btn-save-port" type="button" class="btn btn-primary" data-i18n="btnSave">保存</button>
                   </div>
                 </div>
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-label">标签组颜色</div>
-                    <div class="setting-desc">代理新开后台标签页归组时使用的 Chrome 分组色</div>
+                    <div class="setting-label" data-i18n="setColorLabel">标签组颜色</div>
+                    <div class="setting-desc" data-i18n="setColorDesc">代理新开后台标签页归组时使用的 Chrome 分组色</div>
                   </div>
                   <div id="seg-group-color" class="seg-group">
                     <button type="button" class="seg-btn" data-val="green">
                       <span class="swatch-dot swatch-green" aria-hidden="true"></span>
-                      <span>墨绿</span>
+                      <span data-i18n="colorGreen">墨绿</span>
                     </button>
                     <button type="button" class="seg-btn" data-val="blue">
                       <span class="swatch-dot swatch-blue" aria-hidden="true"></span>
-                      <span>海蓝</span>
+                      <span data-i18n="colorBlue">海蓝</span>
                     </button>
                     <button type="button" class="seg-btn" data-val="grey">
                       <span class="swatch-dot swatch-grey" aria-hidden="true"></span>
-                      <span>石板灰</span>
+                      <span data-i18n="colorGrey">石板灰</span>
                     </button>
                   </div>
                 </div>
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-label">自动折叠标签组</div>
-                    <div class="setting-desc">后台代理页面默认收起，减少占用个人标签栏空间</div>
+                    <div class="setting-label" data-i18n="setCollapseLabel">自动折叠标签组</div>
+                    <div class="setting-desc" data-i18n="setCollapseDesc">后台代理页面默认收起，减少占用个人标签栏空间</div>
                   </div>
                   <div id="seg-collapse" class="seg-group">
-                    <button type="button" class="seg-btn" data-val="true">开启</button>
-                    <button type="button" class="seg-btn" data-val="false">关闭</button>
+                    <button type="button" class="seg-btn" data-val="true" data-i18n="optOn">开启</button>
+                    <button type="button" class="seg-btn" data-val="false" data-i18n="optOff">关闭</button>
                   </div>
                 </div>
 
                 <div class="setting-row">
                   <div>
-                    <div class="setting-label">空闲标签自动回收</div>
-                    <div class="setting-desc">超时未操作且未处于人工接管状态的会话页自动关闭</div>
+                    <div class="setting-label" data-i18n="setIdleLabel">空闲标签自动回收</div>
+                    <div class="setting-desc" data-i18n="setIdleDesc">超时未操作且未处于人工接管状态的会话页自动关闭</div>
                   </div>
                   <div id="seg-idle" class="seg-group">
-                    <button type="button" class="seg-btn" data-val="10">10 分钟</button>
-                    <button type="button" class="seg-btn" data-val="30">30 分钟</button>
-                    <button type="button" class="seg-btn" data-val="60">60 分钟</button>
-                    <button type="button" class="seg-btn" data-val="0">不回收</button>
+                    <button type="button" class="seg-btn" data-val="10" data-i18n="optMin10">10 分钟</button>
+                    <button type="button" class="seg-btn" data-val="30" data-i18n="optMin30">30 分钟</button>
+                    <button type="button" class="seg-btn" data-val="60" data-i18n="optMin60">60 分钟</button>
+                    <button type="button" class="seg-btn" data-val="0" data-i18n="optMin0">不回收</button>
                   </div>
                 </div>
               </div>
@@ -366,29 +366,43 @@
             <div class="col-stack">
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">界面外观</h2>
+                  <h2 class="card-title" data-i18n="cardAppearanceTitle">界面外观</h2>
                 </div>
                 <div class="card-body">
-                  <div class="setting-desc" style="margin-bottom: 10px;">控制弹窗与控制台画布的日夜主题表现</div>
+                  <div class="setting-desc" style="margin-bottom: 10px;" data-i18n="setThemeDesc">控制弹窗与控制台画布的日夜主题表现</div>
                   <div id="seg-theme" class="seg-group seg-full">
-                    <button type="button" class="seg-btn" data-val="auto">跟随系统</button>
-                    <button type="button" class="seg-btn" data-val="light">浅色</button>
-                    <button type="button" class="seg-btn" data-val="dark">深色</button>
+                    <button type="button" class="seg-btn" data-val="auto" data-i18n="optAuto">跟随系统</button>
+                    <button type="button" class="seg-btn" data-val="light" data-i18n="optLight">浅色</button>
+                    <button type="button" class="seg-btn" data-val="dark" data-i18n="optDark">深色</button>
                   </div>
                 </div>
               </div>
 
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">Chrome 标签组预览</h2>
+                  <h2 class="card-title" data-i18n="cardLanguageTitle">界面语言</h2>
+                </div>
+                <div class="card-body">
+                  <div class="setting-desc" style="margin-bottom: 10px;" data-i18n="setLangDesc">自动匹配浏览器界面语言，或手动锁定中英文</div>
+                  <div id="seg-locale" class="seg-group seg-full">
+                    <button type="button" class="seg-btn" data-val="auto" data-i18n="optLangAuto">自动</button>
+                    <button type="button" class="seg-btn" data-val="zh" data-i18n="optLangZh">中文</button>
+                    <button type="button" class="seg-btn" data-val="en" data-i18n="optLangEn">English</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title" data-i18n="cardPreviewTitle">Chrome 标签组预览</h2>
                 </div>
                 <div class="card-body">
                   <div class="tab-preview-bar">
                     <span id="preview-group-chip" class="preview-group-chip color-green">Pond</span>
                     <div id="preview-tab-item" class="preview-tab-item">
-                      <span>Google Flow</span>
+                      <span>vite.dev</span>
                     </div>
-                    <span id="preview-collapsed-hint" class="preview-collapsed-hint">已收起会话页</span>
+                    <span id="preview-collapsed-hint" class="preview-collapsed-hint" data-i18n="previewCollapsedHint">已收起会话页</span>
                   </div>
                   <div id="preview-group-note" class="setting-desc" style="margin-top: 10px;">
                     墨绿标签组，新建后台会话后默认收起
@@ -401,15 +415,15 @@
           <section id="panel-logs" class="panel-stack hidden">
             <div class="stat-strip">
               <div class="stat-card">
-                <div class="stat-label">累计操作记录</div>
+                <div class="stat-label" data-i18n="statLogsTotal">累计操作记录</div>
                 <div id="stat-logs-total" class="stat-value tabular">0</div>
               </div>
               <div class="stat-card">
-                <div class="stat-label">成功执行</div>
+                <div class="stat-label" data-i18n="statLogsOk">成功执行</div>
                 <div id="stat-logs-ok" class="stat-value tabular">0</div>
               </div>
               <div class="stat-card">
-                <div class="stat-label">异常记录</div>
+                <div class="stat-label" data-i18n="statLogsErr">异常记录</div>
                 <div id="stat-logs-err" class="stat-value tabular">0</div>
               </div>
             </div>
@@ -417,11 +431,11 @@
             <div class="card">
               <div class="card-head">
                 <div class="logs-head-left">
-                  <h2 class="card-title">近期操作流水</h2>
+                  <h2 class="card-title" data-i18n="cardLogsTitle">近期操作流水</h2>
                   <div id="logs-filter" class="seg-group">
-                    <button type="button" class="seg-btn active" data-log-filter="all">全部</button>
-                    <button type="button" class="seg-btn" data-log-filter="ok">成功</button>
-                    <button type="button" class="seg-btn" data-log-filter="err">失败</button>
+                    <button type="button" class="seg-btn active" data-log-filter="all" data-i18n="filterAll">全部</button>
+                    <button type="button" class="seg-btn" data-log-filter="ok" data-i18n="filterOk">成功</button>
+                    <button type="button" class="seg-btn" data-log-filter="err" data-i18n="filterErr">失败</button>
                   </div>
                 </div>
                 <button id="opt-btn-clear-logs" type="button" class="btn-subtle">
@@ -430,11 +444,11 @@
                     <path d="M19 6l-1 14H6L5 6" />
                     <path d="M10 11v6M14 11v6" />
                   </svg>
-                  <span>清空</span>
+                  <span data-i18n="btnClear">清空</span>
                 </button>
               </div>
               <div id="opt-logs-list" class="row-list">
-                <div class="empty-line">暂无操作记录</div>
+                <div class="empty-line" data-i18n="emptyLogs">暂无操作记录</div>
               </div>
             </div>
           </section>

@@ -4,10 +4,12 @@ import { collectSnapshotInPage } from "./snapshot";
 interface BoxResult {
   found: boolean;
   disabled?: boolean;
+  obscured?: boolean;
   reason?: string;
   x?: number;
   y?: number;
   tag?: string;
+  blankHref?: string;
 }
 
 const KEY_MAP: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
@@ -87,12 +89,14 @@ function parseKeyCombo(combo: string): {
   };
 }
 
-// Self-contained async function executed in ISOLATED world via CDP Runtime.evaluate
+// Self-contained async function executed in ISOLATED world via CDP Runtime.evaluate.
+// Supports open Shadow DOM, same-origin nested iframes, stability check, and occlusion guard.
 async function resolveStableTargetInPage(
   target: string,
   requireEnabled: boolean,
   shouldScroll: boolean,
   requireStability: boolean,
+  checkOcclusion: boolean,
   timeoutMs: number,
 ): Promise<BoxResult> {
   const g = window as unknown as {
@@ -100,10 +104,55 @@ async function resolveStableTargetInPage(
     __pondRefUrl?: string;
   };
 
+  const getFrameChainOffset = (el: Element): { dx: number; dy: number; topFrame: Element | null } => {
+    let dx = 0;
+    let dy = 0;
+    let topFrame: Element | null = null;
+    let curWin: Window | null = el.ownerDocument?.defaultView ?? null;
+    let hops = 0;
+    while (curWin && curWin !== window && hops < 8) {
+      hops += 1;
+      try {
+        const frameEl = curWin.frameElement as HTMLElement | null;
+        if (!frameEl) break;
+        topFrame = frameEl;
+        const fr = frameEl.getBoundingClientRect();
+        const fs = (frameEl.ownerDocument?.defaultView || window).getComputedStyle(frameEl);
+        dx += fr.left + (parseFloat(fs.borderLeftWidth) || 0);
+        dy += fr.top + (parseFloat(fs.borderTopWidth) || 0);
+        curWin = frameEl.ownerDocument?.defaultView ?? null;
+      } catch {
+        break;
+      }
+    }
+    return { dx, dy, topFrame };
+  };
+
+  const getViewportBox = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    const { dx, dy, topFrame } = getFrameChainOffset(el);
+    return {
+      left: r.left + dx,
+      top: r.top + dy,
+      right: r.right + dx,
+      bottom: r.bottom + dy,
+      width: r.width,
+      height: r.height,
+      localCx: r.left + r.width / 2,
+      localCy: r.top + r.height / 2,
+      cx: r.left + dx + r.width / 2,
+      cy: r.top + dy + r.height / 2,
+      topFrame,
+    };
+  };
+
   const queryDeep = (sel: string): Element[] => {
     const out: Element[] = [];
     const seen = new Set<Element>();
-    const visit = (root: Document | ShadowRoot): void => {
+    const visited = new Set<Node>();
+    const visit = (root: Document | ShadowRoot, depth: number): void => {
+      if (depth > 8 || visited.has(root)) return;
+      visited.add(root);
       try {
         for (const el of root.querySelectorAll(sel)) {
           if (!seen.has(el)) {
@@ -115,10 +164,18 @@ async function resolveStableTargetInPage(
         // invalid CSS selector
       }
       for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) visit(el.shadowRoot);
+        if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
+        if (el.tagName === "IFRAME") {
+          try {
+            const doc = (el as HTMLIFrameElement).contentDocument;
+            if (doc) visit(doc, depth + 1);
+          } catch {
+            // cross-origin iframe
+          }
+        }
       }
     };
-    visit(document);
+    visit(document, 0);
     return out;
   };
 
@@ -160,16 +217,70 @@ async function resolveStableTargetInPage(
 
   const matchVisible = (el: Element | null): Element | null => {
     if (!el || !el.isConnected) return null;
-    const style = window.getComputedStyle(el);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      Number(style.opacity || "1") <= 0.05
-    ) {
+    const win = el.ownerDocument?.defaultView || window;
+    const style = win.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return null;
+    }
+    const tag = el.tagName.toLowerCase();
+    const inputType = tag === "input" ? (el.getAttribute("type") || "").toLowerCase() : "";
+    const allowZeroOpacity =
+      tag === "input" &&
+      (inputType === "checkbox" || inputType === "radio" || inputType === "file") &&
+      style.pointerEvents !== "none";
+    if (!allowZeroOpacity && Number(style.opacity || "1") <= 0.05) {
       return null;
     }
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? el : null;
+  };
+
+  const describeElement = (el: Element): string => {
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? `#${el.id}` : "";
+    const cls =
+      typeof el.className === "string" && el.className.trim()
+        ? `.${el.className.trim().split(/\s+/).slice(0, 2).join(".")}`
+        : "";
+    return `${tag}${id}${cls}`;
+  };
+
+  const checkHitOccluded = (el: Element): string | null => {
+    const box = getViewportBox(el);
+    const rootNode = el.getRootNode() as Document | ShadowRoot;
+    const hitInRoot =
+      typeof rootNode.elementFromPoint === "function"
+        ? rootNode.elementFromPoint(box.localCx, box.localCy)
+        : null;
+
+    const isAllowedLocal = (hit: Element | null): boolean => {
+      if (!hit) return true;
+      if (hit === el || el.contains(hit) || hit.contains(el)) return true;
+      const labels = (el as HTMLInputElement).labels;
+      if (labels) {
+        for (const lbl of Array.from(labels)) {
+          if (lbl === hit || lbl.contains(hit)) return true;
+        }
+      }
+      const root = el.getRootNode() as ShadowRoot;
+      if (root && root.host) {
+        const host = root.host;
+        if (hit === host || hit.contains(host)) return true;
+      }
+      return false;
+    };
+
+    if (!isAllowedLocal(hitInRoot)) {
+      return describeElement(hitInRoot!);
+    }
+
+    if (box.topFrame) {
+      const topHit = document.elementFromPoint(box.cx, box.cy);
+      if (topHit && topHit !== box.topFrame && !box.topFrame.contains(topHit) && !topHit.contains(box.topFrame)) {
+        return describeElement(topHit);
+      }
+    }
+    return null;
   };
 
   const findOnce = (): { el: Element | null; reason?: string } => {
@@ -223,17 +334,21 @@ async function resolveStableTargetInPage(
   };
 
   const scrollIfOffscreen = (el: Element): void => {
-    const r = el.getBoundingClientRect();
+    const box = getViewportBox(el);
     const vh = window.innerHeight || 900;
     const vw = window.innerWidth || 1440;
-    const outside = r.bottom <= 4 || r.top >= vh - 4 || r.right <= 4 || r.left >= vw - 4;
+    const outside = box.bottom <= 4 || box.top >= vh - 4 || box.right <= 4 || box.left >= vw - 4;
     if (outside) {
       el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      if (box.topFrame) {
+        box.topFrame.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      }
     }
   };
 
   const deadline = Date.now() + Math.max(0, timeoutMs);
   let lastReason = `Element not found or not visible: ${target}`;
+  let centeredForOcclusion = false;
 
   while (true) {
     const { el, reason } = findOnce();
@@ -247,52 +362,72 @@ async function resolveStableTargetInPage(
         lastReason = `Element is disabled: ${target}`;
       } else {
         if (shouldScroll) scrollIfOffscreen(el);
-        const r1 = el.getBoundingClientRect();
-        const x1 = r1.left + r1.width / 2;
-        const y1 = r1.top + r1.height / 2;
 
-        if (!requireStability) {
-          return {
-            found: true,
-            disabled,
-            tag: el.tagName.toLowerCase(),
-            x: x1,
-            y: y1,
-          };
+        let blocker = checkOcclusion ? checkHitOccluded(el) : null;
+        if (blocker && shouldScroll && !centeredForOcclusion) {
+          centeredForOcclusion = true;
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          await new Promise((r) => setTimeout(r, 40));
+          blocker = checkHitOccluded(el);
         }
 
-        await new Promise((r) => setTimeout(r, 55));
-        if (matchVisible(el)) {
-          const r2 = el.getBoundingClientRect();
-          const x2 = r2.left + r2.width / 2;
-          const y2 = r2.top + r2.height / 2;
-          if (Math.abs(x2 - x1) <= 2 && Math.abs(y2 - y1) <= 2) {
+        if (blocker) {
+          lastReason = `Element '${target}' is obscured by ${blocker} (pass force=true to override)`;
+        } else {
+          const b1 = getViewportBox(el);
+          const getBlankHref = (node: Element): string | undefined => {
+            const anchor = node.closest("a[href]") as HTMLAnchorElement | null;
+            if (!anchor || !anchor.target) return undefined;
+            if (["_self", "_parent", "_top"].includes(anchor.target.toLowerCase())) return undefined;
+            return /^https?:\/\//i.test(anchor.href || "") ? anchor.href : undefined;
+          };
+          if (!requireStability) {
             return {
               found: true,
               disabled,
               tag: el.tagName.toLowerCase(),
-              x: x2,
-              y: y2,
+              x: b1.cx,
+              y: b1.cy,
+              blankHref: getBlankHref(el),
             };
+          }
+
+          await new Promise((r) => setTimeout(r, 55));
+          if (matchVisible(el)) {
+            const b2 = getViewportBox(el);
+            if (Math.abs(b2.cx - b1.cx) <= 2 && Math.abs(b2.cy - b1.cy) <= 2) {
+              const blockerAfter = checkOcclusion ? checkHitOccluded(el) : null;
+              if (!blockerAfter) {
+                return {
+                  found: true,
+                  disabled,
+                  tag: el.tagName.toLowerCase(),
+                  x: b2.cx,
+                  y: b2.cy,
+                  blankHref: getBlankHref(el),
+                };
+              }
+              lastReason = `Element '${target}' is obscured by ${blockerAfter} (pass force=true to override)`;
+            }
           }
         }
       }
     }
 
     if (Date.now() >= deadline) {
-      return { found: false, reason: lastReason };
+      return { found: false, obscured: lastReason.includes("obscured"), reason: lastReason };
     }
     await new Promise((r) => setTimeout(r, 90));
   }
 }
 
-function selectOptionInPage(
-  target: string,
-  desired: string,
-): { ok: boolean; value?: string; label?: string; reason?: string } {
+function selectTargetContentsInPage(target: string): { focused: boolean; selectedAll: boolean; hasContent: boolean } {
   const g = window as unknown as { __pondRefs?: Map<string, Element> };
-  const queryDeep = (sel: string): Element | null => {
-    const visit = (root: Document | ShadowRoot): Element | null => {
+  const findDeep = (sel: string): Element | null => {
+    const visited = new Set<Node>();
+    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
+      if (depth > 8 || visited.has(root)) return null;
+      visited.add(root);
       try {
         const hit = root.querySelector(sel);
         if (hit) return hit;
@@ -301,13 +436,91 @@ function selectOptionInPage(
       }
       for (const el of root.querySelectorAll("*")) {
         if (el.shadowRoot) {
-          const nested = visit(el.shadowRoot);
-          if (nested) return nested;
+          const n = visit(el.shadowRoot, depth + 1);
+          if (n) return n;
+        }
+        if (el.tagName === "IFRAME") {
+          try {
+            const doc = (el as HTMLIFrameElement).contentDocument;
+            if (doc) {
+              const n = visit(doc, depth + 1);
+              if (n) return n;
+            }
+          } catch {
+            // cross-origin
+          }
         }
       }
       return null;
     };
-    return visit(document);
+    return visit(document, 0);
+  };
+
+  const el = target.startsWith("@e") ? (g.__pondRefs?.get(target) ?? null) : findDeep(target);
+  if (!el || el.nodeType !== 1) {
+    return { focused: false, selectedAll: false, hasContent: false };
+  }
+  const htmlEl = el as HTMLElement;
+  if (typeof htmlEl.focus === "function") htmlEl.focus();
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea") {
+    const inp = el as HTMLInputElement;
+    const len = (inp.value || "").length;
+    try {
+      inp.select();
+      return { focused: true, selectedAll: true, hasContent: len > 0 };
+    } catch {
+      return { focused: true, selectedAll: false, hasContent: len > 0 };
+    }
+  }
+  if (htmlEl.isContentEditable) {
+    const win = el.ownerDocument?.defaultView || window;
+    const sel = win.getSelection();
+    const range = (el.ownerDocument || document).createRange();
+    range.selectNodeContents(el);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    return { focused: true, selectedAll: true, hasContent: (el.textContent || "").length > 0 };
+  }
+  return { focused: true, selectedAll: false, hasContent: false };
+}
+
+function selectOptionInPage(
+  target: string,
+  desired: string,
+): { ok: boolean; value?: string; label?: string; reason?: string } {
+  const g = window as unknown as { __pondRefs?: Map<string, Element> };
+  const queryDeep = (sel: string): Element | null => {
+    const visited = new Set<Node>();
+    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
+      if (depth > 8 || visited.has(root)) return null;
+      visited.add(root);
+      try {
+        const hit = root.querySelector(sel);
+        if (hit) return hit;
+      } catch {
+        // ignore invalid selector
+      }
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) {
+          const nested = visit(el.shadowRoot, depth + 1);
+          if (nested) return nested;
+        }
+        if (el.tagName === "IFRAME") {
+          try {
+            const doc = (el as HTMLIFrameElement).contentDocument;
+            if (doc) {
+              const nested = visit(doc, depth + 1);
+              if (nested) return nested;
+            }
+          } catch {
+            // cross-origin
+          }
+        }
+      }
+      return null;
+    };
+    return visit(document, 0);
   };
 
   const el = target.startsWith("@e") ? (g.__pondRefs?.get(target) ?? null) : queryDeep(target);
@@ -341,7 +554,10 @@ function extractPageTextInPage(
   maxChars: number,
 ): { url: string; title: string; text: string; length: number; truncated: boolean } {
   const queryDeep = (sel: string): Element | null => {
-    const visit = (root: Document | ShadowRoot): Element | null => {
+    const visited = new Set<Node>();
+    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
+      if (depth > 8 || visited.has(root)) return null;
+      visited.add(root);
       try {
         const hit = root.querySelector(sel);
         if (hit) return hit;
@@ -350,13 +566,24 @@ function extractPageTextInPage(
       }
       for (const el of root.querySelectorAll("*")) {
         if (el.shadowRoot) {
-          const nested = visit(el.shadowRoot);
+          const nested = visit(el.shadowRoot, depth + 1);
           if (nested) return nested;
+        }
+        if (el.tagName === "IFRAME") {
+          try {
+            const doc = (el as HTMLIFrameElement).contentDocument;
+            if (doc) {
+              const nested = visit(doc, depth + 1);
+              if (nested) return nested;
+            }
+          } catch {
+            // cross-origin
+          }
         }
       }
       return null;
     };
-    return visit(document);
+    return visit(document, 0);
   };
 
   let container: Element | null = null;
@@ -452,8 +679,8 @@ async function readCapturedBlobInPage(timeoutMs: number): Promise<{
       }
       return {
         ready: true,
-        filename: latest.download || "pond_download.jpg",
-        mimeType: blob?.type || "image/jpeg",
+        filename: latest.download || "pond_download.bin",
+        mimeType: blob?.type || "application/octet-stream",
         base64: btoa(binary),
       };
     }
@@ -462,7 +689,11 @@ async function readCapturedBlobInPage(timeoutMs: number): Promise<{
   }
 }
 
-function showHandoffBannerInPage(message: string): Promise<boolean> {
+function showHandoffBannerInPage(
+  titleText: string,
+  message: string,
+  buttonText: string,
+): Promise<boolean> {
   return new Promise((resolve) => {
     const existing = document.getElementById("pond-handoff-host");
     if (existing) existing.remove();
@@ -478,7 +709,7 @@ function showHandoffBannerInPage(message: string): Promise<boolean> {
       "width:320px;background:#ffffff;color:#0f172a;border:1px solid #e4e7ec;border-radius:10px;padding:14px 16px;box-shadow:0 12px 30px -8px rgba(15,23,42,0.18);";
 
     const title = document.createElement("div");
-    title.textContent = "Pond 等待你的操作";
+    title.textContent = titleText;
     title.style.cssText = "font-size:14px;font-weight:600;margin-bottom:6px;color:#0f172a;";
 
     const desc = document.createElement("div");
@@ -487,7 +718,7 @@ function showHandoffBannerInPage(message: string): Promise<boolean> {
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = "我已完成，继续";
+    btn.textContent = buttonText;
     btn.style.cssText =
       "width:100%;height:34px;border:none;border-radius:7px;background:#0f172a;color:#ffffff;font-size:13px;font-weight:500;cursor:pointer;";
     btn.onclick = () => {
@@ -531,6 +762,7 @@ async function resolveTargetAcrossNav(
   requireEnabled: boolean,
   shouldScroll: boolean,
   requireStability: boolean,
+  checkOcclusion: boolean,
   timeoutMs: number,
 ): Promise<BoxResult> {
   const deadline = Date.now() + timeoutMs;
@@ -541,14 +773,12 @@ async function resolveTargetAcrossNav(
       const box = await hub.evalFn(
         tabId,
         resolveStableTargetInPage,
-        [target, requireEnabled, shouldScroll, requireStability, remaining],
+        [target, requireEnabled, shouldScroll, requireStability, checkOcclusion, remaining],
         "ISOLATED",
       );
       lastBox = box;
-      if (box.found) return box;
       return box;
     } catch {
-      // Execution context destroyed mid-navigation; wait briefly and retry
       await new Promise((r) => setTimeout(r, 150));
     }
   }
@@ -612,6 +842,17 @@ async function waitForTabReady(
   });
 }
 
+function isZhLocale(hub: DebuggerHub): boolean {
+  const pref = hub.getSettings().locale;
+  if (pref === "zh") return true;
+  if (pref === "en") return false;
+  const uiLang =
+    (typeof chrome !== "undefined" && chrome.i18n?.getUILanguage?.()) ||
+    (typeof navigator !== "undefined" ? navigator.language : "en") ||
+    "en";
+  return uiLang.toLowerCase().startsWith("zh");
+}
+
 export async function dispatchAction(
   hub: DebuggerHub,
   method: string,
@@ -658,7 +899,7 @@ export async function dispatchAction(
         existingTab !== undefined
           ? await resolveTabId(hub, params, false)
           : await hub.ensureSessionTab(session, url);
-      hub.invalidateIsolatedContext(tabId);
+      hub.invalidateTabFrameState(tabId);
       if (existingTab !== undefined) {
         await hub.sendCdp(tabId, "Page.navigate", { url });
       }
@@ -678,7 +919,7 @@ export async function dispatchAction(
       if (!entry) {
         throw new Error(`No ${method} history entry available`);
       }
-      hub.invalidateIsolatedContext(tabId);
+      hub.invalidateTabFrameState(tabId);
       await hub.sendCdp(tabId, "Page.navigateToHistoryEntry", { entryId: entry.id });
       await waitForTabReady(hub, tabId, "domcontentloaded", 20_000);
       const info = await chrome.tabs.get(tabId);
@@ -686,11 +927,25 @@ export async function dispatchAction(
     }
     case "reload": {
       const tabId = await resolveTabId(hub, params, false);
-      hub.invalidateIsolatedContext(tabId);
+      hub.invalidateTabFrameState(tabId);
       await hub.sendCdp(tabId, "Page.reload", { ignoreCache: Boolean(params.force) });
       await waitForTabReady(hub, tabId, "domcontentloaded", 20_000);
       const info = await chrome.tabs.get(tabId);
       return { tabId, url: info.url || "", title: info.title || "" };
+    }
+    case "dialog": {
+      const tabId = await resolveTabId(hub, params, false);
+      if (typeof params.accept === "boolean") {
+        hub.setNextDialogPolicy(tabId, {
+          accept: params.accept,
+          promptText: typeof params.prompt_text === "string" ? params.prompt_text : undefined,
+        });
+      }
+      return {
+        tabId,
+        configured: typeof params.accept === "boolean",
+        lastDialog: hub.getLastDialog(tabId),
+      };
     }
     case "snapshot": {
       const tabId = await resolveTabId(hub, params, true);
@@ -716,10 +971,31 @@ export async function dispatchAction(
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const force = Boolean(params.force);
       const warmed = await hub.ensureCompositorWarmed(tabId);
-      const box = await resolveTargetAcrossNav(hub, tabId, target, !force, true, true, timeoutMs);
+      const box = await resolveTargetAcrossNav(
+        hub,
+        tabId,
+        target,
+        !force,
+        true,
+        true,
+        !force,
+        timeoutMs,
+      );
       if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
         throw new Error(box.reason || `Cannot click target: ${target}`);
       }
+      hub.clearOpenedChildren(tabId);
+      const clickStartedAt = Date.now();
+      const tabInfoBefore = await chrome.tabs.get(tabId).catch(() => null);
+      const windowTabsBefore =
+        tabInfoBefore?.windowId !== undefined
+          ? await chrome.tabs.query({ windowId: tabInfoBefore.windowId }).catch(() => [])
+          : [];
+      const beforeTabIds = new Set(
+        windowTabsBefore.map((t) => t.id).filter((id): id is number => id !== undefined),
+      );
+
+      let fallbackBlankHref: string | null = null;
       if (warmed) {
         await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
           type: "mouseMoved",
@@ -747,36 +1023,132 @@ export async function dispatchAction(
           pointerType: "mouse",
         });
       } else {
-        await hub.evalFn(
+        fallbackBlankHref = await hub.evalFn(
           tabId,
-          (sel: string) => {
+          (sel: string): string | null => {
             const g = window as unknown as { __pondRefs?: Map<string, Element> };
-            const visit = (root: Document | ShadowRoot): Element | null => {
-              try {
-                const hit = root.querySelector(sel);
-                if (hit) return hit;
-              } catch {
-                // ignore
-              }
-              for (const el of root.querySelectorAll("*")) {
-                if (el.shadowRoot) {
-                  const n = visit(el.shadowRoot);
-                  if (n) return n;
+            const queryAllDeep = (css: string): Element[] => {
+              const out: Element[] = [];
+              const seen = new Set<Element>();
+              const visit = (root: Document | ShadowRoot, depth: number): void => {
+                if (depth > 8) return;
+                try {
+                  for (const hit of root.querySelectorAll(css)) {
+                    if (!seen.has(hit)) {
+                      seen.add(hit);
+                      out.push(hit);
+                    }
+                  }
+                } catch {
+                  // ignore
                 }
-              }
-              return null;
+                for (const el of root.querySelectorAll("*")) {
+                  if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
+                  if (el.tagName === "IFRAME") {
+                    try {
+                      const doc = (el as HTMLIFrameElement).contentDocument;
+                      if (doc) visit(doc, depth + 1);
+                    } catch {
+                      // cross-origin
+                    }
+                  }
+                }
+              };
+              visit(document, 0);
+              return out;
             };
-            const el = sel.startsWith("@e") ? (g.__pondRefs?.get(sel) ?? null) : visit(document);
-            if (el instanceof HTMLElement) {
-              el.focus();
-              el.click();
+            const resolveOne = (t: string): Element | null => {
+              if (t.startsWith("@e")) return g.__pondRefs?.get(t) ?? null;
+              const hasText = t.match(/^(.*):has-text\((["'])(.*?)\2\)$/);
+              if (hasText) {
+                const base = hasText[1].trim() || "*";
+                const needle = hasText[3];
+                for (const c of queryAllDeep(base)) {
+                  const txt = ((c as HTMLElement).innerText || c.textContent || "").trim();
+                  if (txt.includes(needle)) return c;
+                }
+                return null;
+              }
+              if (t.startsWith("text=")) {
+                const needle = t.slice(5);
+                for (const c of queryAllDeep("button, a, [role='button'], [role='menuitem'], span, div")) {
+                  const txt = ((c as HTMLElement).innerText || c.textContent || "").trim();
+                  if (txt === needle || txt.includes(needle)) return c;
+                }
+                return null;
+              }
+              return queryAllDeep(t)[0] ?? null;
+            };
+            const el = resolveOne(sel);
+            if (!el || el.nodeType !== 1) return null;
+            const htmlEl = el as HTMLElement;
+            const anchor = el.closest("a[href]") as HTMLAnchorElement | null;
+            const blankHref =
+              anchor &&
+              anchor.target &&
+              !["_self", "_parent", "_top"].includes(anchor.target.toLowerCase()) &&
+              anchor.href &&
+              /^https?:\/\//i.test(anchor.href)
+                ? anchor.href
+                : null;
+            let prevented = false;
+            if (blankHref && anchor) {
+              anchor.addEventListener(
+                "click",
+                (e) => {
+                  if (e.defaultPrevented) prevented = true;
+                },
+                { once: true },
+              );
             }
+            if (typeof htmlEl.focus === "function") htmlEl.focus();
+            if (typeof htmlEl.click === "function") htmlEl.click();
+            return blankHref && !prevented ? blankHref : null;
           },
           [target],
           "ISOLATED",
+          true,
         );
       }
-      return { clicked: target, x: Math.round(box.x), y: Math.round(box.y) };
+      await new Promise((r) => setTimeout(r, 220));
+      if (tabInfoBefore?.windowId !== undefined) {
+        const afterTabs = await chrome.tabs
+          .query({ windowId: tabInfoBefore.windowId })
+          .catch(() => []);
+        const parentSession = hub.getSessionForTab(tabId);
+        for (const t of afterTabs) {
+          if (t.id !== undefined && !beforeTabIds.has(t.id) && (t.openerTabId === tabId || t.openerTabId === undefined)) {
+            hub.registerOpenedChild(tabId, t.id, t.windowId, parentSession);
+          }
+        }
+      }
+      let openedTabs = await hub.drainOpenedChildren(tabId);
+      const effectiveBlankHref = fallbackBlankHref || box.blankHref || null;
+      if (openedTabs.length === 0 && effectiveBlankHref && isUrlAllowed(effectiveBlankHref)) {
+        const created = await chrome.tabs.create({
+          url: effectiveBlankHref,
+          active: false,
+          openerTabId: tabId,
+          windowId: tabInfoBefore?.windowId,
+        });
+        if (created.id !== undefined) {
+          hub.registerOpenedChild(
+            tabId,
+            created.id,
+            created.windowId ?? tabInfoBefore?.windowId,
+            hub.getSessionForTab(tabId),
+          );
+          openedTabs = await hub.drainOpenedChildren(tabId);
+        }
+      }
+      const lastDialog = hub.getLastDialog(tabId);
+      return {
+        clicked: target,
+        x: Math.round(box.x),
+        y: Math.round(box.y),
+        ...(openedTabs.length > 0 ? { openedTabs } : {}),
+        ...(lastDialog && lastDialog.timestamp >= clickStartedAt ? { dialog: lastDialog } : {}),
+      };
     }
     case "fill": {
       const tabId = await resolveTabId(hub, params, false);
@@ -784,7 +1156,16 @@ export async function dispatchAction(
       const value = String(params.value ?? "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const warmed = await hub.ensureCompositorWarmed(tabId);
-      const box = await resolveTargetAcrossNav(hub, tabId, target, false, true, true, timeoutMs);
+      const box = await resolveTargetAcrossNav(
+        hub,
+        tabId,
+        target,
+        false,
+        true,
+        true,
+        false,
+        timeoutMs,
+      );
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot fill target: ${target}`);
       }
@@ -807,61 +1188,42 @@ export async function dispatchAction(
           clickCount: 1,
           pointerType: "mouse",
         });
-      } else {
-        await hub.evalFn(
-          tabId,
-          (sel: string) => {
-            const g = window as unknown as { __pondRefs?: Map<string, Element> };
-            const visit = (root: Document | ShadowRoot): Element | null => {
-              try {
-                const hit = root.querySelector(sel);
-                if (hit) return hit;
-              } catch {
-                // ignore
-              }
-              for (const el of root.querySelectorAll("*")) {
-                if (el.shadowRoot) {
-                  const n = visit(el.shadowRoot);
-                  if (n) return n;
-                }
-              }
-              return null;
-            };
-            const el = sel.startsWith("@e") ? (g.__pondRefs?.get(sel) ?? null) : visit(document);
-            if (el instanceof HTMLElement) {
-              el.focus();
-            }
-          },
-          [target],
-          "ISOLATED",
-        );
       }
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        modifiers: 2,
-        windowsVirtualKeyCode: 65,
-        key: "a",
-        code: "KeyA",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        modifiers: 2,
-        windowsVirtualKeyCode: 65,
-        key: "a",
-        code: "KeyA",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        windowsVirtualKeyCode: 8,
-        key: "Backspace",
-        code: "Backspace",
-      });
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        windowsVirtualKeyCode: 8,
-        key: "Backspace",
-        code: "Backspace",
-      });
+      const selState = await hub.evalFn(tabId, selectTargetContentsInPage, [target], "ISOLATED");
+      if (!selState.selectedAll) {
+        const selectAllMod =
+          typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent)
+            ? 4
+            : 2;
+        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          modifiers: selectAllMod,
+          windowsVirtualKeyCode: 65,
+          key: "a",
+          code: "KeyA",
+        });
+        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          modifiers: selectAllMod,
+          windowsVirtualKeyCode: 65,
+          key: "a",
+          code: "KeyA",
+        });
+      }
+      if (selState.hasContent || !selState.selectedAll) {
+        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          windowsVirtualKeyCode: 8,
+          key: "Backspace",
+          code: "Backspace",
+        });
+        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          windowsVirtualKeyCode: 8,
+          key: "Backspace",
+          code: "Backspace",
+        });
+      }
       if (value.length > 0) {
         await hub.sendCdp(tabId, "Input.insertText", { text: value });
       }
@@ -893,14 +1255,18 @@ export async function dispatchAction(
       const locatorExpr = `(() => {
         const t = ${JSON.stringify(target)};
         if (t.startsWith("@e")) return (window.__pondRefs && window.__pondRefs.get(t)) || null;
-        const visit = (root) => {
+        const visit = (root, d) => {
+          if (d > 8) return null;
           try { const hit = root.querySelector(t); if (hit) return hit; } catch {}
           for (const el of root.querySelectorAll("*")) {
-            if (el.shadowRoot) { const n = visit(el.shadowRoot); if (n) return n; }
+            if (el.shadowRoot) { const n = visit(el.shadowRoot, d + 1); if (n) return n; }
+            if (el.tagName === "IFRAME") {
+              try { if (el.contentDocument) { const n = visit(el.contentDocument, d + 1); if (n) return n; } } catch {}
+            }
           }
           return null;
         };
-        return visit(document);
+        return visit(document, 0);
       })()`;
       const remote = await hub.evalExpr<{ objectId?: string }>(
         tabId,
@@ -922,13 +1288,15 @@ export async function dispatchAction(
       const keyName = String(params.key || "Enter");
       const combo = parseKeyCombo(keyName);
       await hub.ensureCompositorWarmed(tabId);
+      const downType = combo.text ? "keyDown" : "rawKeyDown";
       await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
+        type: downType,
         modifiers: combo.modifiers,
         key: combo.key,
         code: combo.code,
         windowsVirtualKeyCode: combo.keyCode,
-        text: combo.text,
+        nativeVirtualKeyCode: combo.keyCode,
+        ...(combo.text ? { text: combo.text, unmodifiedText: combo.text } : {}),
       });
       await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
         type: "keyUp",
@@ -936,6 +1304,7 @@ export async function dispatchAction(
         key: combo.key,
         code: combo.code,
         windowsVirtualKeyCode: combo.keyCode,
+        nativeVirtualKeyCode: combo.keyCode,
       });
       return { pressed: keyName };
     }
@@ -944,7 +1313,16 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 5_000;
       await hub.ensureCompositorWarmed(tabId);
-      const box = await resolveTargetAcrossNav(hub, tabId, target, false, true, true, timeoutMs);
+      const box = await resolveTargetAcrossNav(
+        hub,
+        tabId,
+        target,
+        false,
+        true,
+        true,
+        false,
+        timeoutMs,
+      );
       if (!box.found || box.x === undefined || box.y === undefined) {
         throw new Error(box.reason || `Cannot hover target: ${target}`);
       }
@@ -967,7 +1345,16 @@ export async function dispatchAction(
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 15_000;
-      const box = await resolveTargetAcrossNav(hub, tabId, target, false, false, false, timeoutMs);
+      const box = await resolveTargetAcrossNav(
+        hub,
+        tabId,
+        target,
+        false,
+        false,
+        false,
+        false,
+        timeoutMs,
+      );
       if (box.found) return { visible: true, target };
       throw new Error(box.reason || `Timed out after ${timeoutMs}ms waiting for ${target}`);
     }
@@ -981,11 +1368,8 @@ export async function dispatchAction(
     case "screenshot": {
       const tabId = await resolveTabId(hub, params, false);
       const fullPage = Boolean(params.full_page);
-      const shot = await hub.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", {
-        format: "png",
-        captureBeyondViewport: fullPage,
-      });
-      return { base64: shot.data };
+      const data = await hub.captureTabScreenshot(tabId, fullPage);
+      return { base64: data };
     }
     case "capture_arm": {
       const tabId = await resolveTabId(hub, params, false);
@@ -1001,7 +1385,16 @@ export async function dispatchAction(
     }
     case "handoff": {
       const tabId = await resolveTabId(hub, params, false);
-      const message = String(params.message || "请在浏览器中完成人工确认后点击继续。");
+      const zh = isZhLocale(hub);
+      const message = String(
+        params.message ||
+          (zh
+            ? "请在浏览器中完成人工确认后点击继续。"
+            : "Complete the required action in this tab, then click Continue."),
+      );
+      const titleText = zh ? "Pond 等待你的操作" : "Pond needs your attention";
+      const btnText = zh ? "我已完成，继续" : "I'm done, continue";
+      const notifTitle = zh ? "Pond 需要人工接管" : "Pond handoff required";
       hub.setHandoffActive(tabId, true);
       try {
         try {
@@ -1013,13 +1406,13 @@ export async function dispatchAction(
           chrome.notifications.create(`pond-handoff-${tabId}`, {
             type: "basic",
             iconUrl: "icons/icon-128.png",
-            title: "Pond 需要人工接管",
+            title: notifTitle,
             message,
           });
         } catch {
           // notifications permission optional
         }
-        await hub.evalFn(tabId, showHandoffBannerInPage, [message], "ISOLATED");
+        await hub.evalFn(tabId, showHandoffBannerInPage, [titleText, message, btnText], "ISOLATED");
         return { resumed: true };
       } finally {
         hub.setHandoffActive(tabId, false);

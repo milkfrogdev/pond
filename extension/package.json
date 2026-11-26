@@ -9,6 +9,11 @@
     "build": "vite build",
     "pack:store": "node scripts/pack-store.mjs"
   },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
   "devDependencies": {
     "@types/chrome": "^0.0.295",
     "jsdom": "^25.0.1",

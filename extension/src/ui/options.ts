@@ -1,7 +1,17 @@
 import {
+  applyStaticI18n,
+  formatGroupPreviewNote,
+  formatLogCount,
+  formatTabCount,
+  getDict,
+  resolveEffectiveLocale,
+  type EffectiveLocale,
+} from "../shared/i18n";
+import {
   formatPairingCode,
   type ActivityLogItem,
   type IdleRecycleMinutes,
+  type LocalePreference,
   type PondRuntimeStatus,
   type PondSettings,
   type TabGroupColor,
@@ -16,46 +26,6 @@ import {
 } from "../shared/storage";
 import { applyTheme } from "../shared/theme";
 import { initTooltips, showToast } from "./tooltip";
-
-const TITLES: Record<string, string> = {
-  connection: "连接与配对",
-  tabs: "托管标签页",
-  preferences: "偏好设置",
-  logs: "活动记录",
-};
-
-const ACTION_LABELS: Record<string, string> = {
-  tabs_list: "查询标签页列表",
-  tabs_open: "新建会话标签页",
-  tabs_close: "关闭托管标签页",
-  tabs_adopt: "接管当前标签页",
-  tabs_group_close: "清理会话标签组",
-  navigate: "访问目标网页",
-  back: "返回上一页",
-  forward: "前进下一页",
-  reload: "刷新当前页面",
-  snapshot: "提取交互元素结构",
-  read: "提取页面正文内容",
-  click: "点击页面元素",
-  fill: "填写输入内容",
-  select: "选择下拉选项",
-  upload: "上传本地文件",
-  press: "触发键盘按键",
-  hover: "悬停页面元素",
-  scroll: "滚动页面视图",
-  wait: "等待页面元素",
-  eval: "读取页面状态",
-  screenshot: "截取当前画面",
-  capture_arm: "准备捕获文件下载",
-  capture_read: "读取生成图像数据",
-  handoff: "等待人工接管确认",
-};
-
-const COLOR_LABELS: Record<TabGroupColor, string> = {
-  green: "墨绿",
-  blue: "海蓝",
-  grey: "石板灰",
-};
 
 const TAB_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>`;
 const CHECK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
@@ -75,6 +45,7 @@ const pairStateEl = document.getElementById("opt-pair-state") as HTMLElement;
 const portValEl = document.getElementById("opt-port-val") as HTMLElement;
 const sumTabsEl = document.getElementById("opt-sum-tabs") as HTMLElement;
 const sumLogsEl = document.getElementById("opt-sum-logs") as HTMLElement;
+const extVersionEl = document.getElementById("opt-ext-version") as HTMLElement;
 const formPair = document.getElementById("opt-form-pair") as HTMLFormElement;
 const inputCode = document.getElementById("opt-input-code") as HTMLInputElement;
 const btnUnpair = document.getElementById("opt-btn-unpair") as HTMLButtonElement;
@@ -99,8 +70,22 @@ const previewCollapsedHint = document.getElementById("preview-collapsed-hint") a
 const previewGroupNote = document.getElementById("preview-group-note") as HTMLElement;
 
 let currentSettings: PondSettings;
+let activeLocale: EffectiveLocale = "zh";
+let currentSection = "connection";
 let cachedLogs: ActivityLogItem[] = [];
+let lastStatus: PondRuntimeStatus | null = null;
 let logFilter: "all" | "ok" | "err" = "all";
+
+function sectionTitle(name: string): string {
+  const d = getDict(activeLocale);
+  const map: Record<string, string> = {
+    connection: d.navConnection,
+    tabs: d.navTabs,
+    preferences: d.navPreferences,
+    logs: d.navLogs,
+  };
+  return map[name] || d.navConnection;
+}
 
 function positionNavPill(): void {
   const active = navList.querySelector<HTMLButtonElement>(".nav-item.active");
@@ -114,11 +99,12 @@ function positionNavPill(): void {
 }
 
 function switchSection(name: string): void {
-  pageTitle.textContent = TITLES[name] || "连接与配对";
+  currentSection = name;
+  pageTitle.textContent = sectionTitle(name);
   document.querySelectorAll<HTMLButtonElement>(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.nav === name);
   });
-  for (const key of Object.keys(TITLES)) {
+  for (const key of ["connection", "tabs", "preferences", "logs"]) {
     const panel = document.getElementById(`panel-${key}`);
     if (panel) panel.classList.toggle("hidden", key !== name);
   }
@@ -148,42 +134,42 @@ function syncGroupPreview(): void {
   previewGroupChip.className = `preview-group-chip color-${color}`;
   previewTabItem.classList.toggle("hidden", collapsed);
   previewCollapsedHint.classList.toggle("hidden", !collapsed);
-  const label = COLOR_LABELS[color] || "墨绿";
-  previewGroupNote.textContent = collapsed
-    ? `${label}标签组，新建后台会话后默认收起`
-    : `${label}标签组，保持展开以查看代理操作页面`;
+  previewGroupNote.textContent = formatGroupPreviewNote(activeLocale, color, collapsed);
 }
 
 function updateHeaderPill(status: PondRuntimeStatus): void {
+  const d = getDict(activeLocale);
   const labelEl = connPill.querySelector(".status-label") as HTMLElement;
   connPill.className = "status-pill";
   sideStatus.className = "side-status";
 
   if (status.connectionState === "connected") {
     connPill.classList.add("ok");
-    labelEl.textContent = "已连接";
+    labelEl.textContent = d.statusConnected;
     sideStatus.classList.add("live");
-    sideStatusText.textContent = "中继通道就绪";
+    sideStatusText.textContent = d.sideReady;
   } else if (status.connectionState === "connecting") {
     connPill.classList.add("warn");
-    labelEl.textContent = "连接中";
-    sideStatusText.textContent = "正在握手连接";
+    labelEl.textContent = d.statusConnecting;
+    sideStatusText.textContent = d.sideConnecting;
   } else if (status.connectionState === "error") {
     connPill.classList.add("bad");
-    labelEl.textContent = "未连通";
-    sideStatusText.textContent = "未连通本地中继";
+    labelEl.textContent = d.statusError;
+    sideStatusText.textContent = d.sideError;
   } else {
     connPill.classList.add("muted");
-    labelEl.textContent = status.paired ? "待重连" : "未配对";
-    sideStatusText.textContent = status.paired ? "等待中继唤醒" : "等待输入配对码";
+    labelEl.textContent = status.paired ? d.statusPending : d.statusUnpaired;
+    sideStatusText.textContent = status.paired ? d.sidePending : d.sideUnpaired;
   }
   pillPortEl.textContent = String(status.relayPort);
 }
 
 function renderStatus(status: PondRuntimeStatus): void {
+  lastStatus = status;
+  const d = getDict(activeLocale);
   updateHeaderPill(status);
 
-  pairStateEl.textContent = status.paired ? status.browserName || "Chrome 日常窗口" : "未配对";
+  pairStateEl.textContent = status.paired ? status.browserName || "Google Chrome" : d.statusUnpaired;
   portValEl.textContent = `127.0.0.1:${status.relayPort}`;
   btnUnpair.classList.toggle("hidden", !status.paired);
 
@@ -191,7 +177,7 @@ function renderStatus(status: PondRuntimeStatus): void {
   const adoptedCount = status.tabs.filter((t) => t.adopted).length;
   const autoCount = total - adoptedCount;
   navTabCount.textContent = String(total);
-  sumTabsEl.textContent = `${total} 个`;
+  sumTabsEl.textContent = formatTabCount(activeLocale, total);
   statTabsTotal.textContent = String(total);
   statTabsAuto.textContent = String(autoCount);
   statTabsAdopted.textContent = String(adoptedCount);
@@ -200,7 +186,7 @@ function renderStatus(status: PondRuntimeStatus): void {
   if (total === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-line";
-    empty.textContent = "当前没有正在执行的标签页";
+    empty.textContent = d.emptyTabs;
     tabsList.appendChild(empty);
     return;
   }
@@ -218,12 +204,12 @@ function renderStatus(status: PondRuntimeStatus): void {
     main.className = "row-main";
     const title = document.createElement("div");
     title.className = "row-title";
-    title.textContent = tab.title || tab.url || "未命名标签页";
+    title.textContent = tab.title || tab.url || d.untitledTab;
     const sub = document.createElement("div");
     sub.className = "row-sub";
     const tag = document.createElement("span");
     tag.className = tab.adopted ? "session-tag is-adopted" : "session-tag";
-    tag.textContent = tab.adopted ? "已接管个人页" : tab.session;
+    tag.textContent = tab.adopted ? d.tagAdoptedLong : tab.session;
     const hostSpan = document.createElement("span");
     hostSpan.className = "row-host";
     hostSpan.textContent = tab.url;
@@ -236,7 +222,7 @@ function renderStatus(status: PondRuntimeStatus): void {
     const focusBtn = document.createElement("button");
     focusBtn.type = "button";
     focusBtn.className = "btn-subtle";
-    focusBtn.textContent = "切换查看";
+    focusBtn.textContent = d.btnFocus;
     focusBtn.onclick = async () => {
       await sendRuntimeMessage({ type: "focus_tab", tabId: tab.tabId });
     };
@@ -244,7 +230,7 @@ function renderStatus(status: PondRuntimeStatus): void {
     const releaseBtn = document.createElement("button");
     releaseBtn.type = "button";
     releaseBtn.className = "btn btn-secondary btn-sm";
-    releaseBtn.textContent = tab.adopted ? "释放" : "关闭";
+    releaseBtn.textContent = tab.adopted ? d.btnRelease : d.btnClose;
     releaseBtn.onclick = async () => {
       await sendRuntimeMessage({ type: "release_tab", tabId: tab.tabId, close: !tab.adopted });
       await refreshAll();
@@ -257,7 +243,7 @@ function renderStatus(status: PondRuntimeStatus): void {
 }
 
 function formatActionName(action: string): string {
-  return ACTION_LABELS[action] || action;
+  return getDict(activeLocale).actions[action] || action;
 }
 
 function formatDuration(ms?: number): string {
@@ -267,6 +253,7 @@ function formatDuration(ms?: number): string {
 }
 
 function renderFilteredLogs(): void {
+  const d = getDict(activeLocale);
   const filtered =
     logFilter === "all"
       ? cachedLogs
@@ -278,7 +265,7 @@ function renderFilteredLogs(): void {
   if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-line";
-    empty.textContent = cachedLogs.length === 0 ? "暂无操作记录" : "当前筛选下没有记录";
+    empty.textContent = cachedLogs.length === 0 ? d.emptyLogs : d.emptyLogsFiltered;
     logsList.appendChild(empty);
     return;
   }
@@ -321,7 +308,7 @@ function renderFilteredLogs(): void {
     }
     const pill = document.createElement("span");
     pill.className = item.ok ? "status-pill ok" : "status-pill bad";
-    pill.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span class="status-label">${item.ok ? "完成" : "失败"}</span>`;
+    pill.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span class="status-label">${item.ok ? d.logDone : d.logFail}</span>`;
     right.appendChild(pill);
 
     row.append(main, right);
@@ -334,25 +321,40 @@ async function renderLogs(): Promise<void> {
   const okCount = cachedLogs.filter((i) => i.ok).length;
   const errCount = cachedLogs.length - okCount;
   navLogCount.textContent = String(cachedLogs.length);
-  sumLogsEl.textContent = `${cachedLogs.length} 条`;
+  sumLogsEl.textContent = formatLogCount(activeLocale, cachedLogs.length);
   statLogsTotal.textContent = String(cachedLogs.length);
   statLogsOk.textContent = String(okCount);
   statLogsErr.textContent = String(errCount);
   renderFilteredLogs();
 }
 
+function applyLocaleUi(): void {
+  activeLocale = resolveEffectiveLocale(currentSettings.locale);
+  applyStaticI18n(activeLocale);
+  const d = getDict(activeLocale);
+  document.title = d.pageTitleOptions;
+  navList.setAttribute("aria-label", d.navLabel);
+  pageTitle.textContent = sectionTitle(currentSection);
+  if (lastStatus) renderStatus(lastStatus);
+  sumLogsEl.textContent = formatLogCount(activeLocale, cachedLogs.length);
+  renderFilteredLogs();
+  syncGroupPreview();
+}
+
 async function persistSettings(patch: Partial<PondSettings>): Promise<void> {
   currentSettings = { ...currentSettings, ...patch };
   await saveSettings(currentSettings);
   applyTheme(currentSettings.theme);
+  applyLocaleUi();
   syncAllSettingsUi();
   await sendRuntimeMessage({ type: "settings_updated" });
-  showToast("设置已保存");
+  showToast(getDict(activeLocale).toastSaved);
 }
 
 function syncAllSettingsUi(): void {
   inputPort.value = String(currentSettings.relayPort);
   syncSegGroup("seg-theme", currentSettings.theme);
+  syncSegGroup("seg-locale", currentSettings.locale);
   syncSegGroup("seg-group-color", currentSettings.groupColor);
   syncSegGroup("seg-collapse", String(currentSettings.autoCollapseGroup));
   syncSegGroup("seg-idle", String(currentSettings.idleMinutes));
@@ -387,19 +389,20 @@ document.querySelectorAll<HTMLButtonElement>("[data-quick-theme]").forEach((btn)
 
 document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((btn) => {
   btn.addEventListener("click", async () => {
+    const d = getDict(activeLocale);
     const text = btn.dataset.copy || "";
     try {
       await navigator.clipboard.writeText(text);
       const origHtml = btn.innerHTML;
       btn.classList.add("is-copied");
-      btn.innerHTML = `${CHECK_SVG}<span>已复制</span>`;
-      showToast("已复制到剪贴板");
+      btn.innerHTML = `${CHECK_SVG}<span>${d.btnCopied}</span>`;
+      showToast(d.toastCopied);
       setTimeout(() => {
         btn.classList.remove("is-copied");
         btn.innerHTML = origHtml;
       }, 1500);
     } catch {
-      showToast("复制失败，请手动选中复制", true);
+      showToast(d.toastCopyFail, true);
     }
   });
 });
@@ -417,6 +420,11 @@ document.getElementById("logs-filter")?.addEventListener("click", (ev) => {
 document.getElementById("seg-theme")?.addEventListener("click", (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".seg-btn");
   if (btn?.dataset.val) void persistSettings({ theme: btn.dataset.val as ThemePreference });
+});
+
+document.getElementById("seg-locale")?.addEventListener("click", (ev) => {
+  const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".seg-btn");
+  if (btn?.dataset.val) void persistSettings({ locale: btn.dataset.val as LocalePreference });
 });
 
 document.getElementById("seg-group-color")?.addEventListener("click", (ev) => {
@@ -437,9 +445,10 @@ document.getElementById("seg-idle")?.addEventListener("click", (ev) => {
 });
 
 btnSavePort.addEventListener("click", () => {
+  const d = getDict(activeLocale);
   const port = Number(inputPort.value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    showToast("端口范围需在 1024 到 65535 之间", true);
+    showToast(d.toastPortRange, true);
     return;
   }
   void persistSettings({ relayPort: port });
@@ -452,9 +461,10 @@ inputCode.addEventListener("input", () => {
 
 formPair.addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  const d = getDict(activeLocale);
   const code = inputCode.value.trim();
   if (code.length < 8) {
-    showToast("请输入完整 8 位配对码", true);
+    showToast(d.toastEnterCode, true);
     return;
   }
   const res = await sendRuntimeMessage<{ ok: boolean; error?: string }>({
@@ -462,11 +472,11 @@ formPair.addEventListener("submit", async (ev) => {
     code,
   });
   if (!res.ok) {
-    showToast(res.error || "配对失败", true);
+    showToast(res.error || d.toastPairFail, true);
     return;
   }
   inputCode.value = "";
-  showToast("配对成功");
+  showToast(d.toastPairOk);
   await refreshAll();
 });
 
@@ -477,27 +487,28 @@ function resetOptUnpairArm(): void {
   optUnpairArmed = false;
   clearTimeout(optUnpairTimer);
   btnUnpair.classList.remove("is-arming");
-  btnUnpair.textContent = "解除配对";
+  btnUnpair.textContent = getDict(activeLocale).btnUnpair;
 }
 
 btnUnpair.addEventListener("click", async () => {
+  const d = getDict(activeLocale);
   if (!optUnpairArmed) {
     optUnpairArmed = true;
     btnUnpair.classList.add("is-arming");
-    btnUnpair.textContent = "确认解除？";
+    btnUnpair.textContent = d.btnUnpairConfirm;
     clearTimeout(optUnpairTimer);
     optUnpairTimer = setTimeout(resetOptUnpairArm, 3000);
     return;
   }
   resetOptUnpairArm();
   await sendRuntimeMessage({ type: "unpair" });
-  showToast("已解除配对");
+  showToast(d.toastUnpaired);
   await refreshAll();
 });
 
 btnReconnect.addEventListener("click", async () => {
   await sendRuntimeMessage({ type: "reconnect" });
-  showToast("已触发重连");
+  showToast(getDict(activeLocale).toastReconnecting);
   await refreshAll();
 });
 
@@ -508,15 +519,25 @@ btnRefreshTabs.addEventListener("click", () => {
 btnClearLogs.addEventListener("click", async () => {
   await clearActivityLogs();
   await renderLogs();
-  showToast("记录已清空");
+  showToast(getDict(activeLocale).toastCleared);
 });
 
 async function boot(): Promise<void> {
   initTooltips();
+  if (extVersionEl) {
+    const manifestVer =
+      typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version;
+    extVersionEl.textContent = manifestVer || "0.1.0";
+  }
   currentSettings = await loadSettings();
   applyTheme(currentSettings.theme);
+  applyLocaleUi();
   syncAllSettingsUi();
   await refreshAll();
+  const initialTab = new URLSearchParams(window.location.search).get("section");
+  if (initialTab && ["connection", "tabs", "preferences", "logs"].includes(initialTab)) {
+    switchSection(initialTab);
+  }
   positionNavPill();
 }
 

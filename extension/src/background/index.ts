@@ -15,12 +15,14 @@ import {
 import { dispatchAction } from "./actions";
 import { DebuggerHub } from "./debugger";
 
-const EXT_VERSION = "0.1.0";
+const EXT_VERSION =
+  (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version) || "0.1.0";
 const KEEPALIVE_ALARM = "pond-keepalive";
 
 let settings: PondSettings = {
   relayPort: 19816,
   theme: "auto",
+  locale: "auto",
   groupColor: "green",
   autoCollapseGroup: true,
   idleMinutes: 10,
@@ -282,12 +284,22 @@ chrome.debugger.onDetach.addListener((source) => {
 });
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== undefined && method === "Page.frameNavigated") {
+  if (source.tabId === undefined) return;
+  if (method === "Page.frameNavigated") {
     const frame = (params as { frame?: { parentId?: string } } | undefined)?.frame;
     if (!frame?.parentId) {
       hub.invalidateIsolatedContext(source.tabId);
     }
+  } else if (method === "Page.javascriptDialogOpening") {
+    void hub.handleJavaScriptDialogOpening(
+      source.tabId,
+      (params as { type?: string; message?: string; defaultPrompt?: string; url?: string }) || {},
+    );
   }
+});
+
+chrome.tabs.onCreated.addListener((tab) => {
+  void hub.handleTabCreated(tab);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {

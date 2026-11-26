@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -6,11 +5,48 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const DEFAULT_RELAY_PORT: u16 = 19816;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Format current UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
+pub fn now_rfc3339_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_rfc3339(secs)
+}
+
+pub fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -27,7 +63,6 @@ pub struct PondPaths {
     pub home_dir: PathBuf,
     pub relay_token_path: PathBuf,
     pub paired_browsers_path: PathBuf,
-    pub state_path: PathBuf,
 }
 
 impl PondPaths {
@@ -35,7 +70,6 @@ impl PondPaths {
         Self {
             relay_token_path: home_dir.join("relay.token"),
             paired_browsers_path: home_dir.join("paired_browsers.json"),
-            state_path: home_dir.join("state.json"),
             home_dir,
         }
     }
@@ -77,6 +111,29 @@ pub fn random_hex(num_bytes: usize) -> String {
     hex::encode(buf)
 }
 
+pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("pond"),
+        random_hex(4)
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        fs::write(path, content)?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigError> {
     paths.ensure_dir()?;
     if paths.relay_token_path.is_file() {
@@ -87,7 +144,7 @@ pub fn load_or_create_relay_token(paths: &PondPaths) -> Result<String, ConfigErr
         }
     }
     let token = random_hex(32);
-    fs::write(&paths.relay_token_path, format!("{token}\n"))?;
+    write_file_atomic(&paths.relay_token_path, &format!("{token}\n"))?;
     Ok(token)
 }
 
@@ -121,8 +178,8 @@ pub struct PairedBrowser {
     pub browser_id: String,
     pub browser_name: String,
     pub shared_secret: String,
-    pub paired_at: DateTime<Utc>,
-    pub last_seen_at: DateTime<Utc>,
+    pub paired_at: String,
+    pub last_seen_at: String,
     pub extension_version: String,
 }
 
@@ -130,8 +187,8 @@ pub struct PairedBrowser {
 pub struct PublicPairedBrowser {
     pub browser_id: String,
     pub browser_name: String,
-    pub paired_at: DateTime<Utc>,
-    pub last_seen_at: DateTime<Utc>,
+    pub paired_at: String,
+    pub last_seen_at: String,
     pub extension_version: String,
 }
 
@@ -140,8 +197,8 @@ impl From<&PairedBrowser> for PublicPairedBrowser {
         Self {
             browser_id: item.browser_id.clone(),
             browser_name: item.browser_name.clone(),
-            paired_at: item.paired_at,
-            last_seen_at: item.last_seen_at,
+            paired_at: item.paired_at.clone(),
+            last_seen_at: item.last_seen_at.clone(),
             extension_version: item.extension_version.clone(),
         }
     }
@@ -165,12 +222,8 @@ impl PairedStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw)?;
-        Ok(())
+        write_file_atomic(path, &raw)
     }
 
     pub fn upsert(&mut self, record: PairedBrowser) {
@@ -180,48 +233,6 @@ impl PairedStore {
     pub fn revoke(&mut self, browser_id: &str) -> bool {
         self.browsers.remove(browser_id).is_some()
     }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct PondState {
-    pub default_project_url: Option<String>,
-}
-
-impl PondState {
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)?;
-        if raw.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        Ok(serde_json::from_str(&raw)?)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
-    }
-}
-
-pub fn load_default_flow_project(paths: &PondPaths) -> Option<String> {
-    let state = PondState::load(&paths.state_path).ok()?;
-    state
-        .default_project_url
-        .filter(|u| u.contains("/project/"))
-}
-
-pub fn save_default_flow_project(paths: &PondPaths, url: &str) -> Result<(), ConfigError> {
-    if !url.contains("/project/") {
-        return Ok(());
-    }
-    let mut state = PondState::load(&paths.state_path).unwrap_or_default();
-    state.default_project_url = Some(url.to_string());
-    state.save(&paths.state_path)
 }
 
 #[cfg(test)]
@@ -250,15 +261,28 @@ mod tests {
     }
 
     #[test]
-    fn state_project_url_roundtrip() {
+    fn paired_store_roundtrip_and_revoke() {
         let dir = TempDir::new().unwrap();
-        let paths = PondPaths::from_home(dir.path().to_path_buf());
-        assert_eq!(load_default_flow_project(&paths), None);
-        save_default_flow_project(&paths, "https://flow.google.com/about").unwrap();
-        assert_eq!(load_default_flow_project(&paths), None);
+        let path = dir.path().join("paired_browsers.json");
+        let mut store = PairedStore::load(&path).unwrap();
+        assert!(store.browsers.is_empty());
 
-        let proj = "https://flow.google.com/project/abc-123";
-        save_default_flow_project(&paths, proj).unwrap();
-        assert_eq!(load_default_flow_project(&paths).as_deref(), Some(proj));
+        let now = now_rfc3339_utc();
+        assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_secs_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+        store.upsert(PairedBrowser {
+            browser_id: "br-test1".to_string(),
+            browser_name: "Google Chrome".to_string(),
+            shared_secret: random_hex(32),
+            paired_at: now.clone(),
+            last_seen_at: now,
+            extension_version: "0.1.0".to_string(),
+        });
+        store.save(&path).unwrap();
+
+        let mut loaded = PairedStore::load(&path).unwrap();
+        assert_eq!(loaded.browsers.len(), 1);
+        assert!(loaded.revoke("br-test1"));
+        assert!(!loaded.revoke("br-test1"));
     }
 }

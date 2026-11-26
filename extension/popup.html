@@ -25,18 +25,18 @@
           <span class="brand-name">Pond</span>
           <span id="conn-pill" class="status-pill muted">
             <span class="status-dot" aria-hidden="true"></span>
-            <span class="status-label">未连接</span>
+            <span class="status-label" data-i18n="statusUnpaired">未配对</span>
           </span>
         </div>
         <div class="header-actions">
-          <button id="btn-theme" type="button" class="icon-btn" data-tip="切换深浅外观" aria-label="切换深浅外观">
+          <button id="btn-theme" type="button" class="icon-btn" data-i18n-tip="tipThemeToggle" data-tip="切换深浅外观" aria-label="切换深浅外观">
             <span id="popup-theme-icon" class="theme-icon-swap" aria-hidden="true">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
               </svg>
             </span>
           </button>
-          <button id="btn-options" type="button" class="icon-btn" data-tip="打开控制台" aria-label="打开控制台">
+          <button id="btn-options" type="button" class="icon-btn" data-i18n-tip="tipOpenOptions" data-tip="打开控制台" aria-label="打开控制台">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="4" y1="21" x2="4" y2="14" />
               <line x1="4" y1="10" x2="4" y2="3" />
@@ -54,44 +54,44 @@
 
       <section id="card-unpaired" class="card hidden">
         <div class="card-head">
-          <h2 class="card-title">配对本地中继</h2>
+          <h2 class="card-title" data-i18n="cardPairTitle">配对本地中继</h2>
         </div>
         <div class="card-body">
           <div class="pair-hint-row">
             <span class="pair-hint-code">pond pair</span>
-            <button id="btn-copy-pair" type="button" class="btn-subtle" data-tip="复制终端配对命令">
+            <button id="btn-copy-pair" type="button" class="btn-subtle" data-i18n-tip="tipCopyPair" data-tip="复制终端配对命令">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" />
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
               </svg>
-              <span>复制</span>
+              <span data-i18n="btnCopy">复制</span>
             </button>
           </div>
           <form id="form-pair" class="pair-form">
-            <input id="input-pair-code" type="text" class="field-input code-input" maxlength="9" placeholder="输入 8 位配对码" autocomplete="off" />
-            <button type="submit" class="btn btn-primary">配对连接</button>
+            <input id="input-pair-code" type="text" class="field-input code-input" maxlength="9" data-i18n-placeholder="placeholderPairShort" placeholder="输入 8 位配对码" autocomplete="off" />
+            <button type="submit" class="btn btn-primary" data-i18n="btnPair">配对连接</button>
           </form>
         </div>
       </section>
 
       <section id="card-paired" class="card hidden">
         <div class="card-head">
-          <h2 class="card-title">浏览器桥梁</h2>
-          <button id="btn-reconnect" type="button" class="btn-subtle" data-tip="重新测试连接">
+          <h2 class="card-title" data-i18n="cardBridgeTitle">浏览器桥梁</h2>
+          <button id="btn-reconnect" type="button" class="btn-subtle" data-i18n-tip="tipReconnect" data-tip="重新测试连接">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10" />
               <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
             </svg>
-            <span>重连</span>
+            <span data-i18n="btnReconnect">重连</span>
           </button>
         </div>
         <div class="kv-strip">
           <div class="kv-cell">
-            <div class="kv-label">当前实例</div>
+            <div class="kv-label" data-i18n="kvInstance">当前实例</div>
             <div id="val-browser-name" class="kv-value">Google Chrome</div>
           </div>
           <div class="kv-cell">
-            <div class="kv-label">本地中继端口</div>
+            <div class="kv-label" data-i18n="kvRelayPort">本地中继端口</div>
             <div id="val-port" class="kv-value tabular mono-val">19816</div>
           </div>
         </div>
@@ -103,19 +103,19 @@
               <path d="M15 8V2" />
               <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
             </svg>
-            <span>接入当前标签页</span>
+            <span data-i18n="btnAdopt">接入当前标签页</span>
           </button>
-          <button id="btn-unpair" type="button" class="btn btn-danger-ghost" data-tip="断开与本地中继的绑定">解除配对</button>
+          <button id="btn-unpair" type="button" class="btn btn-danger-ghost" data-i18n="btnUnpair" data-i18n-tip="tipUnpair" data-tip="断开与本地中继的绑定">解除配对</button>
         </div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2 class="card-title">托管中的标签页</h2>
+          <h2 class="card-title" data-i18n="cardTabsTitle">托管中的标签页</h2>
           <span id="tab-count" class="count-chip tabular">0</span>
         </div>
         <div id="tabs-list" class="row-list">
-          <div class="empty-line">当前没有正在执行的标签页</div>
+          <div class="empty-line" data-i18n="emptyTabs">当前没有正在执行的标签页</div>
         </div>
       </section>
     </main>

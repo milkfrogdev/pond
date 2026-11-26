@@ -7,7 +7,6 @@ use tokio::sync::Mutex;
 
 use crate::client::RelayClient;
 use crate::config::PondPaths;
-use crate::workflows::flow::{run_generate, FlowGenerateOptions};
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -46,7 +45,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pond_snapshot",
-            "description": "Return a compact @e1..@eN interactive outline of the active page (pierces open Shadow DOM).",
+            "description": "Return a compact @e1..@eN interactive outline of the active page (pierces open Shadow DOM and same-origin iframes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -60,7 +59,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pond_act",
-            "description": "Perform browser interactions: click, fill, select, press (supports combos like Control+K), hover, scroll, wait, eval, read, upload, back, forward, or reload.",
+            "description": "Perform browser interactions: click, fill, select, press (supports combos like Control+K), hover, scroll, wait, eval, read, upload, back, forward, reload, or dialog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -68,7 +67,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": [
                             "click", "fill", "select", "press", "hover", "scroll",
-                            "wait", "eval", "read", "upload", "back", "forward", "reload"
+                            "wait", "eval", "read", "upload", "back", "forward", "reload", "dialog"
                         ]
                     },
                     "session": { "type": "string" },
@@ -81,7 +80,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "max_chars": { "type": "integer" },
                     "world": { "type": "string", "enum": ["isolated", "main"] },
                     "timeout_ms": { "type": "integer" },
-                    "force": { "type": "boolean" }
+                    "force": { "type": "boolean" },
+                    "accept": { "type": "boolean" },
+                    "prompt_text": { "type": "string" }
                 },
                 "required": ["action"]
             }
@@ -111,26 +112,6 @@ pub fn tool_definitions() -> Vec<Value> {
                     "timeout_ms": { "type": "integer" }
                 },
                 "required": ["message"]
-            }
-        }),
-        json!({
-            "name": "pond_flow_generate",
-            "description": "Generate image(s) in Google Flow via warm browser session and save directly to disk.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "out_path": { "type": "string" },
-                    "aspect": { "type": "string", "enum": ["16:9", "4:3", "1:1", "3:4", "9:16"] },
-                    "count": { "type": "integer" },
-                    "model": { "type": "string" },
-                    "thinking": { "type": "string", "enum": ["low", "medium", "high"] },
-                    "quality": { "type": "string", "enum": ["1k", "2k"] },
-                    "project_url": { "type": "string" },
-                    "new_project": { "type": "boolean" },
-                    "timeout_secs": { "type": "integer" }
-                },
-                "required": ["prompt", "out_path"]
             }
         }),
     ]
@@ -212,7 +193,7 @@ async fn handle_rpc_line_with_client(
         _ => json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": { "code": -32601, "message": format!("Method not found: {tool}", tool = method) }
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
         }),
     };
     Some(resp)
@@ -273,6 +254,7 @@ async fn dispatch_tool(
                     | "back"
                     | "forward"
                     | "reload"
+                    | "dialog"
             ) {
                 return mcp_error(format!("Unsupported action: {action}"));
             }
@@ -310,30 +292,6 @@ async fn dispatch_tool(
         "pond_handoff" => {
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(600_000);
             call_and_format(&client, "handoff", args, Some(timeout + 5_000)).await
-        }
-        "pond_flow_generate" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let out_path = args.get("out_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if prompt.is_empty() || out_path.is_empty() {
-                return mcp_error("prompt and out_path are required".to_string());
-            }
-            let opts = FlowGenerateOptions {
-                prompt,
-                out_path,
-                aspect: args.get("aspect").and_then(|v| v.as_str()).unwrap_or("1:1").to_string(),
-                count: args.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
-                model: args.get("model").and_then(|v| v.as_str()).map(String::from),
-                thinking: args.get("thinking").and_then(|v| v.as_str()).map(String::from),
-                quality: args.get("quality").and_then(|v| v.as_str()).unwrap_or("1k").to_string(),
-                project_url: args.get("project_url").and_then(|v| v.as_str()).map(String::from),
-                new_project: args.get("new_project").and_then(|v| v.as_bool()).unwrap_or(false),
-                timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(120),
-                browser_id: None,
-            };
-            match run_generate(&client, paths, opts).await {
-                Ok(summary) => mcp_text(serde_json::to_string_pretty(&summary).unwrap_or_default()),
-                Err(e) => mcp_error(e),
-            }
         }
         other => mcp_error(format!("Unknown tool: {other}")),
     }
@@ -399,7 +357,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn mcp_initialize_and_tools_list() {
+    async fn mcp_initialize_and_tools_list_are_pure_browser_bridge() {
         let dir = TempDir::new().unwrap();
         let paths = PondPaths::from_home(dir.path().to_path_buf());
 
@@ -407,13 +365,13 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test" } }
         });
         let init_resp = handle_rpc_line(&init_req.to_string(), &paths, 19816)
             .await
             .unwrap();
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "pond");
-        assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
 
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(handle_rpc_line(&notif.to_string(), &paths, 19816).await.is_none());
@@ -423,7 +381,26 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
-        assert!(tools.iter().any(|t| t["name"] == "pond_flow_generate"));
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|t| t["name"] == "pond_snapshot"));
+        assert!(!tools.iter().any(|t| t["name"] == "pond_flow_generate"));
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_unknown_method_and_parse_error() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+
+        let bad = handle_rpc_line("{not valid json", &paths, 19816).await.unwrap();
+        assert_eq!(bad["error"]["code"], -32700);
+
+        let unknown = handle_rpc_line(
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "bogus/op"}).to_string(),
+            &paths,
+            19816,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
     }
 }

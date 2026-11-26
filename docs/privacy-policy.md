@@ -1,6 +1,6 @@
 # Privacy Policy — Pond Browser Extension
 
-**Last updated:** 2026-11-25
+**Last updated:** 2026-11-26
 
 ## English
 
@@ -12,17 +12,18 @@ Pond is a local-first browser bridge developed by WhiteBox (`whiteboxlab`). It c
 * **Third-party AI services:** Any page content you explicitly ask a local AI client (such as Antigravity, Codex, Claude Code, or Cursor) to read is governed solely by the model provider configured in that local client.
 
 ### 2. Local Storage
-The Pond extension stores only the following data locally via `chrome.storage.local`:
+The Pond extension stores only the following data locally via `chrome.storage.local` and `chrome.storage.session`:
 * Pairing identifier and shared HMAC secret generated during explicit one-time pairing.
-* Extension preferences (relay port, theme, tab group color, auto-collapse, idle tab timeout).
-* A rolling local buffer of the latest 50 action timestamps and hostnames for your personal activity view (can be cleared at any time).
+* Extension preferences (relay port, theme, language, tab group color, auto-collapse, idle tab timeout).
+* Ephemeral managed-tab session mapping (cleared when the browser closes).
+* A rolling local buffer of the latest 50 action timestamps, hostnames, and durations for your personal activity view (can be cleared at any time).
 
 ### 3. Permissions Usage
-Pond requests only permissions required for explicit user-initiated tab control:
-* `debugger`, `tabs`, `tabGroups`, `scripting`, `webNavigation`, `alarms`, `storage`, `notifications`, and `<all_urls>` so agents can interact with sites you direct them to.
+Pond operates over pure Chrome DevTools Protocol (`chrome.debugger`) with zero `scripting` or `webNavigation` permissions:
+* `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `notifications`, and `<all_urls>` so agents can interact only with tabs you open or explicitly adopt.
 
 ### 4. Contact
-Questions or security reports: `353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab`
+Questions or security reports: `353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab/pond`
 
 ---
 
@@ -32,5 +33,6 @@ Pond 是由 WhiteBox（`whiteboxlab`）开源的本地优先浏览器桥接扩�
 
 1. **零云端上传与遥测**：Pond 不设任何远程后端，不会将你的浏览历史、页面正文、Cookie、账号密码、截图或行为统计发送到开发者服务器或任何第三方分析服务。
 2. **仅本机回环通信**：所有指令、交互快照与导出数据仅在本机 `127.0.0.1` 回环地址上流转于扩展与你本机运行的 `pond` 进程之间。
-3. **本地存储内容**：仅通过 `chrome.storage.local` 在本机保存一次性配对密钥、扩展外观偏好设置，以及最近 50 条本地操作记录（可随时一键清空）。
-4. **联系方式**：`353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab`
+3. **最小权限集**：Pond 采用纯 CDP 架构，不申请 `scripting` 与 `webNavigation` 权限，仅保留 `debugger`、`tabs`、`tabGroups`、`storage`、`alarms`、`notifications` 与 `<all_urls>`，并显式拦截 `chrome://`、`edge://`、`file://` 等内部协议。
+4. **本地存储内容**：仅在本机保存一次性配对密钥、外观/语言偏好与最近 50 条操作记录（可随时一键清空）。
+5. **联系方式**：`353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab/pond`

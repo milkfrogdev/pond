@@ -4,6 +4,7 @@ export interface SnapshotElementInfo {
   role: string;
   label: string;
   disabled: boolean;
+  inFrame?: boolean;
 }
 
 export interface SnapshotOptions {
@@ -38,16 +39,52 @@ export function collectSnapshotInPage(
   g.__pondRefs = refMap;
   g.__pondRefUrl = window.location.href;
 
+  const getViewportRect = (el: Element): { left: number; top: number; right: number; bottom: number; width: number; height: number } => {
+    const r = el.getBoundingClientRect();
+    let dx = 0;
+    let dy = 0;
+    let curWin: Window | null = el.ownerDocument?.defaultView ?? null;
+    let hops = 0;
+    while (curWin && curWin !== window && hops < 8) {
+      hops += 1;
+      try {
+        const frameEl = curWin.frameElement as HTMLElement | null;
+        if (!frameEl) break;
+        const fr = frameEl.getBoundingClientRect();
+        const fs = (frameEl.ownerDocument?.defaultView || window).getComputedStyle(frameEl);
+        dx += fr.left + (parseFloat(fs.borderLeftWidth) || 0);
+        dy += fr.top + (parseFloat(fs.borderTopWidth) || 0);
+        curWin = frameEl.ownerDocument?.defaultView ?? null;
+      } catch {
+        break;
+      }
+    }
+    return {
+      left: r.left + dx,
+      top: r.top + dy,
+      right: r.right + dx,
+      bottom: r.bottom + dy,
+      width: r.width,
+      height: r.height,
+    };
+  };
+
   const isVisible = (el: Element): boolean => {
-    const style = window.getComputedStyle(el);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      Number(style.opacity || "1") <= 0.02
-    ) {
+    const win = el.ownerDocument?.defaultView || window;
+    const style = win.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") {
       return false;
     }
-    const rect = el.getBoundingClientRect();
+    const tag = el.tagName.toLowerCase();
+    const inputType = tag === "input" ? (el.getAttribute("type") || "").toLowerCase() : "";
+    const allowZeroOpacity =
+      tag === "input" &&
+      (inputType === "checkbox" || inputType === "radio" || inputType === "file") &&
+      style.pointerEvents !== "none";
+    if (!allowZeroOpacity && Number(style.opacity || "1") <= 0.02) {
+      return false;
+    }
+    const rect = getViewportRect(el);
     if (rect.width <= 0 || rect.height <= 0) return false;
     if (viewportOnly) {
       const vh = window.innerHeight || 900;
@@ -62,7 +99,10 @@ export function collectSnapshotInPage(
   const queryDeep = (root: Document | ShadowRoot | Element, sel: string): Element[] => {
     const results: Element[] = [];
     const seen = new Set<Element>();
-    const visit = (node: Document | ShadowRoot | Element): void => {
+    const visitedDocs = new Set<Node>();
+    const visit = (node: Document | ShadowRoot | Element, depth: number): void => {
+      if (depth > 8 || visitedDocs.has(node)) return;
+      visitedDocs.add(node);
       try {
         for (const match of node.querySelectorAll(sel)) {
           if (!seen.has(match)) {
@@ -75,11 +115,30 @@ export function collectSnapshotInPage(
       }
       for (const el of node.querySelectorAll("*")) {
         if (el.shadowRoot) {
-          visit(el.shadowRoot);
+          visit(el.shadowRoot, depth + 1);
+        }
+        if (el.tagName === "IFRAME") {
+          try {
+            const iframe = el as HTMLIFrameElement;
+            const win = iframe.ownerDocument?.defaultView || window;
+            const st = win.getComputedStyle(iframe);
+            const r = iframe.getBoundingClientRect();
+            if (
+              st.display !== "none" &&
+              st.visibility !== "hidden" &&
+              r.width > 0 &&
+              r.height > 0 &&
+              iframe.contentDocument
+            ) {
+              visit(iframe.contentDocument, depth + 1);
+            }
+          } catch {
+            // Cross-origin iframe; safely skip
+          }
         }
       }
     };
-    visit(root);
+    visit(root, 0);
     return results;
   };
 
@@ -90,12 +149,13 @@ export function collectSnapshotInPage(
     const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
     if (labelledBy) {
       const rootNode = el.getRootNode() as Document | ShadowRoot;
+      const ownerDoc = el.ownerDocument || document;
       const parts: string[] = [];
       for (const id of labelledBy.split(/\s+/)) {
         const refEl =
           (rootNode && "getElementById" in rootNode
             ? rootNode.getElementById(id)
-            : null) || document.getElementById(id);
+            : null) || ownerDoc.getElementById(id);
         const t = (refEl?.textContent || "").trim();
         if (t) parts.push(t);
       }
@@ -124,7 +184,8 @@ export function collectSnapshotInPage(
       const href = (el.getAttribute("href") || "").trim();
       if (href && href !== "#" && !href.startsWith("javascript:")) {
         try {
-          const parsed = new URL(href, window.location.href);
+          const baseHref = el.ownerDocument?.location?.href || window.location.href;
+          const parsed = new URL(href, baseHref);
           const seg = parsed.pathname.split("/").filter(Boolean).pop();
           return seg ? `/${seg}` : parsed.host || href.slice(0, 40);
         } catch {
@@ -200,6 +261,7 @@ export function collectSnapshotInPage(
       valueHint = ` value="${curText.slice(0, 32)}" (${selEl.options.length} options)`;
     }
 
+    const inFrame = el.ownerDocument !== document;
     const label = resolveLabel(el, tag, inputType);
     const disabled = Boolean(
       (el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true",
@@ -207,9 +269,10 @@ export function collectSnapshotInPage(
     const ref = `@e${idx++}`;
     refMap.set(ref, el);
 
+    const frameFlag = inFrame ? " [frame]" : "";
     const disabledFlag = disabled ? " (disabled)" : "";
-    lines.push(`${ref} ${role} "${label.replace(/"/g, '\\"')}"${valueHint}${disabledFlag}`);
-    elements.push({ ref, tag, role, label, disabled });
+    lines.push(`${ref} ${role} "${label.replace(/"/g, '\\"')}"${valueHint}${frameFlag}${disabledFlag}`);
+    elements.push({ ref, tag, role, label, disabled, ...(inFrame ? { inFrame: true } : {}) });
   }
 
   return {

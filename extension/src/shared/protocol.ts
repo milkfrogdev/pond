@@ -1,10 +1,12 @@
 export type ThemePreference = "auto" | "light" | "dark";
+export type LocalePreference = "auto" | "zh" | "en";
 export type TabGroupColor = "green" | "blue" | "grey";
 export type IdleRecycleMinutes = 10 | 30 | 60 | 0;
 
 export interface PondSettings {
   relayPort: number;
   theme: ThemePreference;
+  locale: LocalePreference;
   groupColor: TabGroupColor;
   autoCollapseGroup: boolean;
   idleMinutes: IdleRecycleMinutes;
