@@ -326,7 +326,7 @@ async function main() {
 
     // 19: Screenshot PNG integrity
     await runCase(19, "Screenshot PNG magic header & size", async () => {
-      const shot = await client.cmd("screenshot", { session: SESSION, full_page: false });
+      const shot = await client.cmd("screenshot", { session: SESSION, full_page: false, allow_focus: true });
       const buf = Buffer.from(shot.base64, "base64");
       assert(buf.length > 2000, `PNG unexpectedly small: ${buf.length}`);
       assert(

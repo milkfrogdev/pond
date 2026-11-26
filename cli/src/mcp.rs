@@ -89,13 +89,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pond_screenshot",
-            "description": "Capture a PNG screenshot of the tab and optionally save to disk.",
+            "description": "Capture a PNG screenshot of the tab and optionally save to disk (never steals OS focus; pass allow_focus=true to briefly switch tab inside Chrome if background tab is suspended).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
                     "tab_id": { "type": "integer" },
                     "full_page": { "type": "boolean" },
+                    "allow_focus": { "type": "boolean" },
                     "out_path": { "type": "string" }
                 }
             }

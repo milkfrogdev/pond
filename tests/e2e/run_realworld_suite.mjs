@@ -182,7 +182,7 @@ async function main() {
       read.text.includes("documentation examples") || read.title.includes("Example Domain"),
       `Unexpected text: ${read.text}`,
     );
-    const shot = await client.cmd("screenshot", { session, full_page: true });
+    const shot = await client.cmd("screenshot", { session, full_page: true, allow_focus: true });
     const buf = Buffer.from(shot.base64, "base64");
     assert(buf.length > 5000 && buf[0] === 0x89 && buf[1] === 0x50, "Invalid PNG screenshot");
     return `PNG ${buf.length} bytes`;

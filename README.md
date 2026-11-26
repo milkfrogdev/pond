@@ -122,7 +122,7 @@ pond doctor
 - `pond_navigate`：打开网页并等待 DOM / 资源就绪
 - `pond_snapshot`：提取带 `@e1..@eN` 编号的精简交互树（支持 `viewport_only`、`scope`，穿透 Open Shadow DOM 与同源嵌套 `iframe`，自动遮蔽密码框）
 - `pond_act`：执行 `click`、`fill`、`select`、`press`（支持 `Control+K` 等组合键）、`hover`、`scroll`、`wait`、`eval`、`read`（智能提取主正文）、`upload`（本地文件直传）、`back`、`forward`、`reload`、`dialog`（预设 `alert/confirm/prompt` 应答）
-- `pond_screenshot`：截取当前视口或整页 PNG（自动处理折叠后台标签页唤醒并还原焦点）
+- `pond_screenshot`：截取当前视口或整页 PNG（默认严格不抢占系统窗口焦点；后台折叠页休眠时可显式传 `allow_focus=true` 瞬切唤醒并还原）
 - `pond_handoff`：暂停自动化，在页面弹出交接卡片等待人工完成登录或验证码
 
 常用命令行示例：

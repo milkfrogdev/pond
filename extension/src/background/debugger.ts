@@ -600,7 +600,11 @@ export class DebuggerHub {
     return world.executionContextId;
   }
 
-  async captureTabScreenshot(tabId: number, fullPage: boolean): Promise<string> {
+  async captureTabScreenshot(
+    tabId: number,
+    fullPage: boolean,
+    allowFocus = false,
+  ): Promise<string> {
     const take = () =>
       this.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", {
         format: "png",
@@ -619,8 +623,36 @@ export class DebuggerHub {
       return direct;
     }
 
-    // Collapsed/background tab compositor is frozen by Chromium; briefly wake
-    // one frame and immediately restore the user's previous active tab & group state.
+    // Never steal OS window focus by default (no Page.bringToFront).
+    // First attempt a silent in-tab repaint nudge in case the background renderer only paused.
+    await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(
+      () => {},
+    );
+    await this.evalExpr(
+      tabId,
+      "(() => { void document.documentElement?.offsetHeight; return true; })()",
+      "ISOLATED",
+    ).catch(() => {});
+
+    const silentRetry = await Promise.race<string | null>([
+      take()
+        .then((r) => r.data)
+        .catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (silentRetry) {
+      this.warmedTabs.add(tabId);
+      return silentRetry;
+    }
+
+    if (!allowFocus) {
+      throw new Error(
+        "Background tab compositor is suspended; pass allow_focus=true (or uncollapse the tab) to capture a screenshot without stealing OS focus by default.",
+      );
+    }
+
+    // Explicit opt-in only: briefly switch the active tab inside its own window
+    // without calling Page.bringToFront (never raises Chrome over other desktop apps).
     const targetInfo = await chrome.tabs.get(tabId);
     const prevTabs =
       targetInfo.windowId !== undefined
@@ -644,7 +676,6 @@ export class DebuggerHub {
           .catch(() => {});
       }
       await chrome.tabs.update(tabId, { active: true });
-      await this.sendCdp(tabId, "Page.bringToFront").catch(() => {});
       await new Promise((r) => setTimeout(r, 150));
       const shot = await Promise.race<{ data: string } | null>([
         take().catch(() => null),
@@ -653,17 +684,6 @@ export class DebuggerHub {
       if (shot?.data) {
         this.warmedTabs.add(tabId);
         return shot.data;
-      }
-      // Last-resort fallback when OS window is fully minimized/occluded:
-      // chrome.tabs.captureVisibleTab works on the active tab surface directly.
-      if (targetInfo.windowId !== undefined && chrome.tabs.captureVisibleTab) {
-        const dataUrl = await chrome.tabs.captureVisibleTab(targetInfo.windowId, {
-          format: "png",
-        });
-        const prefix = "data:image/png;base64,";
-        if (dataUrl.startsWith(prefix)) {
-          return dataUrl.slice(prefix.length);
-        }
       }
       throw new Error("Timed out capturing screenshot (browser window may be minimized)");
     } finally {

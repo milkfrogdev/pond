@@ -122,7 +122,7 @@ Pond exposes 7 focused browser tools over concurrent stdio MCP:
 - `pond_navigate`: Navigate and wait for DOM or load readiness
 - `pond_snapshot`: Return a compact `@e1..@eN` outline piercing open Shadow DOM and nested same-origin iframes (`viewport_only`, `scope`, password masking)
 - `pond_act`: Execute `click`, `fill`, `select`, `press` (supports combos like `Control+K`), `hover`, `scroll`, `wait`, `eval`, `read`, `upload`, `back`, `forward`, `reload`, and `dialog`
-- `pond_screenshot`: Capture viewport or full-page PNG (automatically wakes collapsed background tabs and restores focus)
+- `pond_screenshot`: Capture viewport or full-page PNG (never steals OS window focus by default; pass `allow_focus=true` to briefly wake a suspended background tab inside Chrome and restore)
 - `pond_handoff`: Pause and display an interactive in-page Continue card for login/2FA/CAPTCHA
 
 CLI examples:

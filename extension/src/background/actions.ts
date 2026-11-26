@@ -1368,7 +1368,8 @@ export async function dispatchAction(
     case "screenshot": {
       const tabId = await resolveTabId(hub, params, false);
       const fullPage = Boolean(params.full_page);
-      const data = await hub.captureTabScreenshot(tabId, fullPage);
+      const allowFocus = Boolean(params.allow_focus);
+      const data = await hub.captureTabScreenshot(tabId, fullPage, allowFocus);
       return { base64: data };
     }
     case "capture_arm": {

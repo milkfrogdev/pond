@@ -239,6 +239,8 @@ enum Commands {
         out: PathBuf,
         #[arg(long)]
         full_page: bool,
+        #[arg(long, help = "Allow briefly activating the tab inside Chrome if background compositor is suspended")]
+        allow_focus: bool,
         #[arg(long, default_value = "default")]
         session: String,
         #[arg(long)]
@@ -795,6 +797,7 @@ async fn run_cli(
         Commands::Screenshot {
             out,
             full_page,
+            allow_focus,
             session,
             tab,
         } => {
@@ -803,7 +806,7 @@ async fn run_cli(
                 .call_cmd(
                     browser_id,
                     "screenshot",
-                    json!({ "session": session, "tab_id": tab, "full_page": full_page }),
+                    json!({ "session": session, "tab_id": tab, "full_page": full_page, "allow_focus": allow_focus }),
                     Some(30_000),
                 )
                 .await?;
