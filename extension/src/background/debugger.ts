@@ -81,6 +81,7 @@ export class DebuggerHub {
   private tabsById = new Map<number, InternalTabRecord>();
   private sessionTabId = new Map<string, number>();
   private groupIdsByWindow = new Map<number, number>();
+  private groupLocksByWindow = new Map<number, Promise<void>>();
   private isolatedContexts = new Map<number, IsolatedWorldEntry>();
   private warmedTabs = new Set<number>();
   private nextDialogPolicy = new Map<number, DialogPolicy>();
@@ -501,6 +502,15 @@ export class DebuggerHub {
 
   private async placeInGroup(tabId: number, windowId?: number): Promise<void> {
     if (!chrome.tabs.group || !chrome.tabGroups || windowId === undefined) return;
+    const prev = this.groupLocksByWindow.get(windowId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.placeInGroupSerial(tabId, windowId));
+    this.groupLocksByWindow.set(windowId, next);
+    await next;
+  }
+
+  private async placeInGroupSerial(tabId: number, windowId: number): Promise<void> {
     try {
       let groupId = this.groupIdsByWindow.get(windowId);
       if (groupId !== undefined) {
@@ -510,8 +520,26 @@ export class DebuggerHub {
           return;
         } catch {
           this.groupIdsByWindow.delete(windowId);
+          groupId = undefined;
         }
       }
+
+      // Reuse any existing "Pond" tab group already present in this window
+      if (chrome.tabGroups.query) {
+        try {
+          const existing = await chrome.tabGroups.query({ windowId, title: "Pond" });
+          if (existing.length > 0) {
+            groupId = existing[0].id;
+            this.groupIdsByWindow.set(windowId, groupId);
+            await chrome.tabs.group({ tabIds: tabId, groupId });
+            void this.persistSessionState();
+            return;
+          }
+        } catch {
+          // fall through to creating a new group
+        }
+      }
+
       groupId = await chrome.tabs.group({ tabIds: tabId });
       this.groupIdsByWindow.set(windowId, groupId);
       await chrome.tabGroups.update(groupId, {
