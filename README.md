@@ -5,8 +5,8 @@
 <h1 align="center">Pond</h1>
 
 <p align="center">
-  <strong>让本地 AI Agent 直接使用你日常浏览器里的标签页、登录态与网页工作流</strong><br/>
-  Local-first pure-CDP AI browser bridge for Windows (Rust CLI + MCP Server + Chrome/Edge MV3 Extension)
+  <strong>本地 Agent 浏览器 MCP：让 Claude Code、Codex、Antigravity、WorkBuddy 自动操作你已登录的日常 Chrome / Edge</strong><br/>
+  Local AI Agent browser MCP server — automate your real logged-in Chrome &amp; Edge with zero re-login, zero focus steal, and instant human handoff
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 ## 为什么做 Pond
 
-如果你让本地 AI Agent（Antigravity、Codex、Claude Code、Cursor 等）操作日常浏览器，通常会卡在两件事上：
+如果你让本地 AI Agent（Claude Code、Codex、Antigravity、WorkBuddy 等）自动操作日常浏览器，通常会卡在两件事上：
 
 - **独立无头浏览器（Playwright 等）**：每次都是空白环境，内部后台、文档系统、登录态和二次验证全都要重登一遍。
 - **浏览器自带远程调试**：Chrome 136 之后限制了默认个人目录直接开调试端口，临时开关在重启浏览器后失效，每次连接还要手点弹窗。
@@ -74,7 +74,7 @@ Pond 换了一条更轻的路径：用一个单文件 Rust 中继（`pond.exe`�
 
 ## 快速上手（零运行库依赖）
 
-> **懒得敲命令？直接让你的 AI Agent 帮你装**：把 [AI 自动化安装指南](docs/ai-install.md) 丢给 **Codex / WorkBuddy / Claude Code / Antigravity / Cursor**，说「帮我安装并配置 Pond」即可（AI 会自动拉取预编译包、解压扩展、写 MCP 配置并吐出 8 位配对码，全程不编译源码）。
+> **懒得敲命令？直接让你的 AI Agent 帮你装**：把 [AI 自动化安装指南](docs/ai-install.md) 丢给 **Claude Code / Codex / Antigravity / WorkBuddy**，说「帮我安装并配置 Pond」即可（AI 会自动拉取预编译包、解压扩展、写 MCP 配置并吐出 8 位配对码，全程不编译源码）。
 
 ### 1. 一条命令同时安装 `pond.exe` 与浏览器扩展（Windows）
 

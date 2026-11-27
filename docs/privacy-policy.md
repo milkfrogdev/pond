@@ -9,7 +9,7 @@ Pond is a local-first browser bridge developed by WhiteBox (`whiteboxlab`). It c
 ### 1. Data Collection and Transmission
 * **No cloud servers or telemetry:** Pond does not send browsing history, page contents, cookies, credentials, screenshots, or usage analytics to any developer-operated server or third-party analytics service.
 * **Local-only communication:** All commands and page snapshots travel exclusively over localhost (`127.0.0.1`) between the Pond browser extension and the local `pond` CLI/MCP process running on your machine.
-* **Third-party AI services:** Any page content you explicitly ask a local AI client (such as Antigravity, Codex, Claude Code, or Cursor) to read is governed solely by the model provider configured in that local client.
+* **Third-party AI services:** Any page content you explicitly ask a local AI client (such as Claude Code, Codex, Antigravity, or WorkBuddy) to read is governed solely by the model provider configured in that local client.
 
 ### 2. Local Storage
 The Pond extension stores only the following data locally via `chrome.storage.local` and `chrome.storage.session`:

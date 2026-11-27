@@ -9,7 +9,7 @@ labels: bug
 - OS: Windows 11 / Windows 10 (version)
 - Browser & Version: Chrome / Edge (version)
 - Pond Version (`pond --version`):
-- AI Client (if MCP): Antigravity / Codex / Claude Code / Cursor
+- AI Client (if MCP): Claude Code / Codex / Antigravity / WorkBuddy
 
 ## Output of `pond doctor`
 ```text

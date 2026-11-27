@@ -5,8 +5,8 @@
 <h1 align="center">Pond</h1>
 
 <p align="center">
-  <strong>Local-first pure-CDP AI browser bridge for your daily Chrome & Edge</strong><br/>
-  Single-binary Rust relay + Concurrent stdio MCP server + MV3 Extension
+  <strong>Local AI Agent browser MCP server: automate your real logged-in Chrome &amp; Edge from Claude Code, Codex, Antigravity &amp; WorkBuddy</strong><br/>
+  Single-binary Rust relay + Concurrent stdio MCP server + Pure-CDP MV3 Extension (no re-login, zero focus steal, human handoff)
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 ## Why Pond
 
-Connecting local AI agents (Antigravity, Codex, Claude Code, Cursor) to websites you actually use usually hits two walls:
+Connecting local AI agents (Claude Code, Codex, Antigravity, WorkBuddy) to automate websites in your daily browser usually hits two walls:
 
 - **Isolated headless browsers (Playwright, etc.)** start clean with no sessions, forcing repeated logins, SSO, and 2FA on internal dashboards and tools.
 - **Built-in remote debugging switches** (especially since Chrome 136 restricted remote debugging on the default profile) reset on browser restart or require clicking repetitive authorization dialogs.
@@ -74,7 +74,7 @@ The UI auto-detects browser language and lets you switch between English / Chine
 
 ## Quick Start (Zero Runtime Dependencies)
 
-> **Want your AI agent to install Pond for you?** Hand [docs/ai-install.md](docs/ai-install.md) to **Codex, WorkBuddy, Claude Code, Antigravity, or Cursor** and ask it to install Pond — it downloads prebuilt artifacts with zero compilation and hands you a ready-to-paste pairing code.
+> **Want your AI agent to install Pond for you?** Hand [docs/ai-install.md](docs/ai-install.md) to **Claude Code, Codex, Antigravity, or WorkBuddy** and ask it to install Pond — it downloads prebuilt artifacts with zero compilation and hands you a ready-to-paste pairing code.
 
 ### 1. One-Command Install (`pond.exe` + Browser Extension on Windows)
 

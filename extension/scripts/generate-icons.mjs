@@ -7,61 +7,21 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ICONS_DIR = path.resolve(__dirname, "../public/icons");
 
-function pt(cx, cy, r, deg) {
-  const rad = (deg * Math.PI) / 180;
-  return [+(cx + r * Math.cos(rad)).toFixed(2), +(cy + r * Math.sin(rad)).toFixed(2)];
-}
-
-function openRingArc(cx, cy, r, gapStartDeg, gapEndDeg) {
-  // Draw clockwise from gapEndDeg around to gapStartDeg (leaving gap in [gapStartDeg, gapEndDeg])
-  const [x1, y1] = pt(cx, cy, r, gapEndDeg);
-  const [x2, y2] = pt(cx, cy, r, gapStartDeg);
-  const sweepSpan = (360 - (gapEndDeg - gapStartDeg)) % 360;
-  const largeArc = sweepSpan > 180 ? 1 : 0;
-  return `M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2}`;
-}
-
-function symmetricCursor(tx, ty, wingA, wingB, notchA, notchB, tailA, tailB) {
-  const p = [
-    [tx, ty],
-    [tx + wingA, ty + wingB],
-    [tx + notchA, ty + notchB],
-    [tx + tailA, ty + tailB],
-    [tx + tailB, ty + tailA],
-    [tx + notchB, ty + notchA],
-    [tx + wingB, ty + wingA],
-  ];
-  return `M ${p.map(([x, y]) => `${+x.toFixed(2)} ${+y.toFixed(2)}`).join(" L ")} Z`;
-}
-
-// Concept 18 final: whole-icon centered & concentric single-frame pure obsidian browser window
+// V3-C2: Obsidian Emerald tab-group browser card + precision cursor
 export function buildPondIconSvg(size = 128) {
   const isMicro = size <= 16;
-  const isSmall = size <= 32;
-  const cx = 63;
-  const cy = 72; // optical midpoint between full tile (64) and viewport (78)
-  const innerW = isMicro ? 7.2 : isSmall ? 4.4 : 3.4;
-  const outerW = isSmall ? 3.8 : 3.0;
-  const barW = isMicro ? 3.6 : isSmall ? 2.4 : 1.7;
-  const dotR = isMicro ? 4.2 : isSmall ? 3.4 : 3.0;
-
-  const ripples = isMicro
-    ? `<path d="${openRingArc(cx, cy, 23, 14, 76)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`
-    : `<path d="${openRingArc(cx, cy, 28, 17, 73)}" stroke="#ffffff" stroke-opacity="0.72" stroke-width="${outerW}" stroke-linecap="round"/>
-  <path d="${openRingArc(cx, cy, 16.5, 13, 77)}" stroke="#ffffff" stroke-width="${innerW}" stroke-linecap="round"/>`;
-
-  const cursorPath = isMicro
-    ? symmetricCursor(cx + 1, cy + 1, 9.5, 30.5, 15, 22, 25.5, 32)
-    : symmetricCursor(cx + 2, cy + 2, 9, 27, 14.5, 19.5, 23.5, 28.5);
+  const frameStroke = isMicro ? 3.2 : 2;
+  const frameOpacity = isMicro ? "0.26" : "0.2";
+  const dotR = isMicro ? 4.2 : 3.6;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <rect x="2" y="2" width="124" height="124" rx="28" fill="#08090c"/>
-  <rect x="2.6" y="2.6" width="122.8" height="122.8" rx="27.4" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.2"/>
-  <line x1="2" y1="28" x2="126" y2="28" stroke="#ffffff" stroke-opacity="0.16" stroke-width="${barW}"/>
-  <circle cx="22" cy="16.5" r="${dotR}" fill="#ffffff"/>
-  <circle cx="34" cy="16.5" r="${dotR}" fill="#ffffff"/>
-  ${ripples}
-  <path d="${cursorPath}" fill="#ffffff"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#0e1014"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="#ffffff" stroke-opacity="${frameOpacity}" stroke-width="${frameStroke}"/>
+  <path d="M 75 34 C 75 29.6 78.6 26 83 26 L 96 26 C 100.4 26 104 29.6 104 34 L 104 46 L 75 46 Z" fill="#272b33"/>
+  <path d="M 20 34 C 20 27.4 25.4 22 32 22 L 62 22 C 68.6 22 74 27.4 74 34 L 74 48 L 20 48 Z" fill="#10b981"/>
+  <circle cx="34" cy="33" r="${dotR}" fill="#052e22"/>
+  <path d="M 20 44 L 96 44 C 102.6 44 108 49.4 108 56 L 108 92 C 108 98.6 102.6 104 96 104 L 32 104 C 25.4 104 20 98.6 20 92 Z" fill="#f8fafc"/>
+  <path d="M 48.5 55.5 L 60.4 92 L 63.8 79.3 L 75 92.8 L 80.6 88 L 69.4 74.5 L 82.5 73.5 Z" fill="#0e1014" stroke="#0e1014" stroke-width="1.6" stroke-linejoin="round"/>
 </svg>\n`;
 }
 
@@ -189,4 +149,4 @@ async function rasterizeWithChromeCdp(sizes) {
 fs.mkdirSync(ICONS_DIR, { recursive: true });
 fs.writeFileSync(path.join(ICONS_DIR, "icon.svg"), buildPondIconSvg(128), "utf-8");
 await rasterizeWithChromeCdp([16, 32, 48, 128]);
-console.log("Generated sleek pure-obsidian single-frame icons (16, 32, 48, 128 PNG + SVG).");
+console.log("Generated Pond V3-C2 obsidian-emerald icons (16, 32, 48, 128 PNG + SVG).");

@@ -1,6 +1,6 @@
 # AI Agent 自动化安装指南 / AI-Assisted Installation Guide
 
-把这篇文档的链接（或原文）发给 **Codex、Claude Code、Antigravity、WorkBuddy、Cursor、Windsurf** 等任意本地 AI Agent，说一句「帮我安装并配置 Pond」，Agent 按下方流程即可零依赖装完。
+把这篇文档的链接（或原文）发给 **Claude Code、Codex、Antigravity、WorkBuddy** 等任意本地 AI Agent，说一句「帮我安装并配置 Pond」，Agent 按下方流程即可零依赖装完。
 
 ---
 
@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/whiteboxlab/pond/main/scripts/install.ps1 
 
 根据用户当前使用的客户端执行对应命令：
 
-- **Antigravity / Codex / Claude Code / Cursor**（自动无损写入配置文件并注册 Windows 计划任务 `PondRelay`）：
+- **Antigravity / Codex / Claude Code**（自动无损写入配置文件并注册 Windows 计划任务 `PondRelay`）：
   ```powershell
   & "$env:LOCALAPPDATA\Pond\pond.exe" install --agent antigravity codex
   # 可选值：antigravity | codex | claude | cursor | all
