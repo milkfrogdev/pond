@@ -3,8 +3,8 @@
 ## Store Listing Metadata
 
 - **Extension Name:** Pond
-- **Short Description (EN, <=132 chars):** Connect your browser to local AI agents via MCP and CLI with pure CDP, explicit pairing, tab grouping, and visual handoff.
-- **Short Description (ZH):** 将日常浏览器安全桥接至本地 AI Agent（MCP / CLI），纯 CDP 架构、一次配对免重复弹窗、标签自动分组与人工接管确认。
+- **Short Description (EN, <=132 chars):** Local AI Agent browser MCP bridge: let Claude Code, Codex, Antigravity & WorkBuddy automate your logged-in Chrome/Edge via CDP.
+- **Short Description (ZH):** 本地 Agent 浏览器 MCP：让 Claude Code、Codex、Antigravity、WorkBuddy 自动操作你已登录的日常 Chrome/Edge，免重登、不抢焦点、支持人工接管。
 - **Category:** Developer Tools
 - **Official Homepage / Repo:** `https://github.com/whiteboxlab/pond`
 - **Privacy Policy URL:** `https://github.com/whiteboxlab/pond/blob/main/docs/privacy-policy.md`
