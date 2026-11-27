@@ -23,7 +23,11 @@ $TargetExe = Join-Path $InstallDir "pond.exe"
 if ($LocalBinary) {
   $src = (Resolve-Path $LocalBinary).Path
   Write-Host "Installing Pond from local binary: $src"
-  Copy-Item -Force $src $TargetExe
+  if ([string]::Equals($src, $TargetExe, [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Host "Binary already in target location; skipping copy."
+  } else {
+    Copy-Item -Force $src $TargetExe
+  }
 } else {
   $baseUrl = if ($Version -eq "latest") {
     "https://github.com/$Repo/releases/latest/download"
