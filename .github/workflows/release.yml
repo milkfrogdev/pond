@@ -33,10 +33,14 @@ jobs:
           cache-dependency-path: extension/pnpm-lock.yaml
 
       - name: Test & build Rust binary
+        working-directory: cli
         shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          cargo test --manifest-path cli/Cargo.toml --locked
-          cargo build --release --manifest-path cli/Cargo.toml --locked
+          cargo test --locked
+          cargo build --release --locked
+          python ../scripts/verify-pe-static.py target/release/pond.exe
 
       - name: Test & package browser extension
         working-directory: extension
@@ -54,6 +58,7 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.1.0-dev" }
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item cli/target/release/pond.exe "dist-release/pond-windows-x64.exe"
+          Copy-Item release/pond-extension-store.zip "dist-release/pond-extension.zip"
           Copy-Item release/pond-extension-store.zip "dist-release/pond-extension-$tag.zip"
           Copy-Item scripts/install.ps1 "dist-release/install.ps1"
           $lines = Get-ChildItem dist-release -File | Sort-Object Name | ForEach-Object {
@@ -67,6 +72,7 @@ jobs:
         with:
           subject-path: |
             dist-release/pond-windows-x64.exe
+            dist-release/pond-extension.zip
             dist-release/pond-extension-*.zip
 
       - name: Publish GitHub Release

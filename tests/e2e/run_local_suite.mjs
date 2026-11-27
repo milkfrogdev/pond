@@ -369,8 +369,13 @@ async function main() {
         const expected = idx % 2 === 0 ? "Pond Architecture Overview" : "Arrived at Page B";
         assert(r.text.includes(expected), `Concurrent session ${sessions[idx]} mismatched content`);
       });
+      const listDuringConc = await client.cmd("tabs_list", {});
+      assert(
+        listDuringConc.pondGroupCount <= 1,
+        `Expected at most 1 Pond tab group under 5-way concurrency, got ${listDuringConc.pondGroupCount}`,
+      );
       await Promise.all(sessions.map((s) => client.cmd("tabs_group_close", { session: s })));
-      return "401/403 + 3 schemes + 5 concurrent sessions ok";
+      return `401/403 + 3 schemes + 5 concurrent sessions in ${listDuringConc.pondGroupCount} group`;
     });
   } finally {
     await client.cmd("tabs_group_close", { session: SESSION }).catch(() => {});

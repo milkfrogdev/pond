@@ -72,35 +72,43 @@ Pond 换了一条更轻的路径：用一个单文件 Rust 中继（`pond.exe`�
 
 ---
 
-## 快速上手
+## 快速上手（零运行库依赖）
 
-### 1. 安装 `pond.exe`（Windows）
+> **懒得敲命令？直接让你的 AI Agent 帮你装**：把 [AI 自动化安装指南](docs/ai-install.md) 丢给 **Codex / WorkBuddy / Claude Code / Antigravity / Cursor**，说「帮我安装并配置 Pond」即可（AI 会自动拉取预编译包、解压扩展、写 MCP 配置并吐出 8 位配对码，全程不编译源码）。
 
-**方式 A：从 GitHub Releases 一键安装（带 SHA256 自动校验）**
+### 1. 一条命令同时安装 `pond.exe` 与浏览器扩展（Windows）
+
+**方式 A：从 GitHub Releases 一键安装（自动校验 SHA256 并解压扩展，无需 Rust / Node / VC++ 运行库）**
 
 ```powershell
 irm https://raw.githubusercontent.com/whiteboxlab/pond/main/scripts/install.ps1 | iex
 ```
 
+执行后会自动落盘到 `%LOCALAPPDATA%\Pond\pond.exe`（加入 PATH）与 `%LOCALAPPDATA%\Pond\extension\`。
+
 **方式 B：直接从源码编译**
 
 ```powershell
 cargo build --release --manifest-path cli\Cargo.toml
-.\scripts\install.ps1 -LocalBinary .\cli\target\release\pond.exe
+cd extension && pnpm install && pnpm run build && pnpm run pack:store && cd ..
+.\scripts\install.ps1 -LocalBinary .\cli\target\release\pond.exe -LocalExtensionZip .\release\pond-extension-store.zip
 ```
 
 ### 2. 加载浏览器扩展
 
-> 扩展正在准备提交 Chrome Web Store 与 Edge 外接加载商店；正式上架前，请从 [GitHub Releases](https://github.com/whiteboxlab/pond/releases) 下载 `pond-extension-*.zip` 并解压（或本地构建 `extension/dist`）：
+> 扩展正在准备提交 Chrome Web Store 与 Edge 外接加载商店；上架前直接加载第 1 步已自动解压好的目录即可：
 
 1. 打开 `chrome://extensions`（或 `edge://extensions`），开启右上角「开发者模式」。
-2. 点击「加载已解压的扩展程序」，选择解压后的目录（或 `extension/dist`）。
+2. 点击「加载已解压的扩展程序」，选择 `%LOCALAPPDATA%\Pond\extension`。
 
 ### 3. 接入 AI 客户端并完成一次配对
 
 ```powershell
 # 写入 MCP 配置并注册原生后台计划任务 PondRelay（不经 PowerShell 包装）
 pond install --agent antigravity codex
+
+# WorkBuddy / Windsurf / Cline 等通用 MCP 客户端可打印标准 JSON 配置：
+pond install --print-mcp
 
 # 生成 8 位一次性配对码，粘贴进浏览器右上角 Pond 扩展弹窗
 pond pair

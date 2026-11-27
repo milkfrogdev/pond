@@ -72,35 +72,43 @@ The UI auto-detects browser language and lets you switch between English / Chine
 
 ---
 
-## Quick Start
+## Quick Start (Zero Runtime Dependencies)
 
-### 1. Install `pond.exe` (Windows)
+> **Want your AI agent to install Pond for you?** Hand [docs/ai-install.md](docs/ai-install.md) to **Codex, WorkBuddy, Claude Code, Antigravity, or Cursor** and ask it to install Pond — it downloads prebuilt artifacts with zero compilation and hands you a ready-to-paste pairing code.
 
-**Option A: One-line installer from GitHub Releases (verifies SHA256)**
+### 1. One-Command Install (`pond.exe` + Browser Extension on Windows)
+
+**Option A: Prebuilt GitHub Release (verifies SHA256, extracts extension automatically; no Rust, Node, or VC++ redistributable needed)**
 
 ```powershell
 irm https://raw.githubusercontent.com/whiteboxlab/pond/main/scripts/install.ps1 | iex
 ```
 
+Installs the statically linked `pond.exe` to `%LOCALAPPDATA%\Pond\pond.exe` (added to `PATH`) and unpacks the extension to `%LOCALAPPDATA%\Pond\extension\`.
+
 **Option B: Build from source**
 
 ```powershell
 cargo build --release --manifest-path cli\Cargo.toml
-.\scripts\install.ps1 -LocalBinary .\cli\target\release\pond.exe
+cd extension && pnpm install && pnpm run build && pnpm run pack:store && cd ..
+.\scripts\install.ps1 -LocalBinary .\cli\target\release\pond.exe -LocalExtensionZip .\release\pond-extension-store.zip
 ```
 
 ### 2. Load the Browser Extension
 
-> Chrome Web Store and Microsoft Edge Add-ons listings are pending submission. Until published, download and unzip `pond-extension-*.zip` from [GitHub Releases](https://github.com/whiteboxlab/pond/releases) (or build `extension/dist` locally):
+> Chrome Web Store and Microsoft Edge Add-ons listings are pending submission. Until published, load the folder already extracted in Step 1:
 
 1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
-2. Click **Load unpacked** and select the extracted folder.
+2. Click **Load unpacked** and select `%LOCALAPPDATA%\Pond\extension`.
 
 ### 3. Configure AI Clients & Pair Once
 
 ```powershell
 # Write MCP entries and register native Task Scheduler job `PondRelay`
 pond install --agent antigravity codex
+
+# For WorkBuddy, Windsurf, Cline, or any generic MCP client:
+pond install --print-mcp
 
 # Print an 8-character pairing code and paste it into the Pond extension popup
 pond pair

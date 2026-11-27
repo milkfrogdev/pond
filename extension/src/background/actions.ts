@@ -862,7 +862,16 @@ export async function dispatchAction(
   switch (method) {
     case "tabs_list": {
       const session = typeof params.session === "string" ? params.session : undefined;
-      return { tabs: await hub.listManagedTabs(session) };
+      let pondGroupCount = 0;
+      if (typeof chrome !== "undefined" && chrome.tabGroups?.query) {
+        try {
+          const groups = await chrome.tabGroups.query({ title: "Pond" });
+          pondGroupCount = groups.length;
+        } catch {
+          // ignore
+        }
+      }
+      return { tabs: await hub.listManagedTabs(session), pondGroupCount };
     }
     case "tabs_open": {
       const session = typeof params.session === "string" && params.session ? params.session : "default";
@@ -991,6 +1000,7 @@ export async function dispatchAction(
         tabInfoBefore?.windowId !== undefined
           ? await chrome.tabs.query({ windowId: tabInfoBefore.windowId }).catch(() => [])
           : [];
+      const prevActiveTabId = windowTabsBefore.find((t) => t.active)?.id;
       const beforeTabIds = new Set(
         windowTabsBefore.map((t) => t.id).filter((id): id is number => id !== undefined),
       );
@@ -1139,6 +1149,27 @@ export async function dispatchAction(
             hub.getSessionForTab(tabId),
           );
           openedTabs = await hub.drainOpenedChildren(tabId);
+        }
+      }
+      // If Chrome auto-activated a newly opened target=_blank child tab from a background agent tab,
+      // silently restore the user's previous active tab and keep the Pond group collapsed.
+      if (
+        openedTabs.length > 0 &&
+        prevActiveTabId !== undefined &&
+        prevActiveTabId !== tabId
+      ) {
+        await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
+        if (
+          hub.getSettings().autoCollapseGroup &&
+          tabInfoBefore?.windowId !== undefined &&
+          chrome.tabGroups?.query
+        ) {
+          const groups = await chrome.tabGroups
+            .query({ windowId: tabInfoBefore.windowId, title: "Pond" })
+            .catch(() => []);
+          for (const g of groups) {
+            await chrome.tabGroups.update(g.id, { collapsed: true }).catch(() => {});
+          }
         }
       }
       const lastDialog = hub.getLastDialog(tabId);

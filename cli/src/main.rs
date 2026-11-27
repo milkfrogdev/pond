@@ -70,6 +70,8 @@ enum Commands {
         list: bool,
         #[arg(long)]
         revoke: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage background Windows Scheduled Task relay
     Relay {
@@ -82,6 +84,9 @@ enum Commands {
         agent: Vec<AgentTarget>,
         #[arg(long)]
         no_task: bool,
+        /// Print a generic MCP server JSON snippet (for WorkBuddy, Windsurf, Cline, Cherry Studio, etc.) without writing files
+        #[arg(long)]
+        print_mcp: bool,
     },
     /// Remove Pond MCP config from AI clients and unregister background relay task
     Uninstall {
@@ -393,11 +398,18 @@ async fn run_cli(
             }
             Ok(0)
         }
-        Commands::Pair { wait, list, revoke } => {
+        Commands::Pair {
+            wait,
+            list,
+            revoke,
+            json,
+        } => {
             let client = RelayClient::new(&paths, port)?;
             if list {
                 let res = client.list_paired().await?;
-                if res.browsers.is_empty() {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+                } else if res.browsers.is_empty() {
                     println!("No paired browsers yet.");
                 } else {
                     for b in res.browsers {
@@ -411,11 +423,27 @@ async fn run_cli(
             }
             if let Some(id) = revoke {
                 let removed = client.revoke_pair(&id).await?;
-                println!("Revoked {id}: {removed}");
+                if json {
+                    println!("{}", json!({ "browser_id": id, "revoked": removed }));
+                } else {
+                    println!("Revoked {id}: {removed}");
+                }
                 return Ok(if removed { 0 } else { 1 });
             }
 
             let started = client.start_pair().await?;
+            if json && wait == 0 {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "code": started.code,
+                        "expires_in_secs": started.expires_in_secs,
+                        "port": port
+                    }))
+                    .unwrap_or_default()
+                );
+                return Ok(0);
+            }
             println!("Pond pairing code (valid {}s): {}", started.expires_in_secs, started.code);
             println!("Open the Pond Chrome/Edge extension popup and paste this code.");
 
@@ -437,7 +465,11 @@ async fn run_cli(
                     if !st.pending_pair {
                         for b in &st.browsers {
                             if !before_ids.contains(&b.browser_id) || !st.browsers.is_empty() {
-                                println!("Paired and connected: {} ({})", b.browser_name, b.browser_id);
+                                if json {
+                                    println!("{}", serde_json::to_string_pretty(&b).unwrap_or_default());
+                                } else {
+                                    println!("Paired and connected: {} ({})", b.browser_name, b.browser_id);
+                                }
                                 return Ok(0);
                             }
                         }
@@ -474,8 +506,27 @@ async fn run_cli(
                 }
             }
         }
-        Commands::Install { agent, no_task } => {
+        Commands::Install {
+            agent,
+            no_task,
+            print_mcp,
+        } => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            if print_mcp {
+                let mut entry = json!({
+                    "command": exe.to_string_lossy(),
+                    "args": ["mcp", "--port", port.to_string()]
+                });
+                if let Some(ref home) = custom_home {
+                    entry["env"] = json!({ "POND_HOME": home });
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "mcpServers": { "pond": entry } }))
+                        .unwrap_or_default()
+                );
+                return Ok(0);
+            }
             let updated = install_for_targets(&agent, &exe, port, custom_home.as_deref())?;
             for line in updated {
                 println!("Configured {line}");
