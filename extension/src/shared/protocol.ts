@@ -83,8 +83,12 @@ export type ExtToRelay =
     };
 
 export function normalizePairingCode(raw: string): string {
-  return raw
-    .trim()
+  const trimmed = raw.trim();
+  const embedded = trimmed.match(/\b([A-Za-z0-9]{4})[-\s]?([A-Za-z0-9]{4})\b/);
+  if (embedded && trimmed.length > 10) {
+    return `${embedded[1]}${embedded[2]}`.toUpperCase();
+  }
+  return trimmed
     .replace(/[^a-zA-Z0-9]/g, "")
     .toUpperCase();
 }

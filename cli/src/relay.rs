@@ -323,7 +323,9 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
     {
         Ok(Some(id)) => id,
         _ => {
-            writer.abort();
+            // Drop sender first so queued PairErr/AuthErr frames flush to the socket cleanly.
+            drop(out_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
             return;
         }
     };
@@ -783,6 +785,49 @@ mod tests {
 
         drop(tx2);
         drop(rx2);
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn invalid_pairing_code_flushes_pair_err_before_closing() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let _pair_resp: PairStartResponse = http
+            .post(format!("http://{addr}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let _ = rx.next().await.unwrap().unwrap();
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ExtToRelay::PairRequest {
+                code: "WRONG-000".to_string(),
+                browser_name: "Chrome".to_string(),
+                extension_version: "0.1.0".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let reply = rx.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<RelayToExt>(&reply).unwrap(),
+            RelayToExt::PairErr { .. }
+        ));
+
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }

@@ -6,8 +6,9 @@ import {
 } from "../src/shared/protocol";
 
 describe("protocol helpers", () => {
-  it("normalizes and formats pairing codes", () => {
+  it("normalizes and formats pairing codes including pasted lines with spaces", () => {
     expect(normalizePairingCode(" ab23-cd45 ")).toBe("AB23CD45");
+    expect(normalizePairingCode("Pond pairing code (valid 600s): K7M9-P4X2")).toBe("K7M9P4X2");
     expect(formatPairingCode("ab23cd45")).toBe("AB23-CD45");
     expect(formatPairingCode("ab2")).toBe("AB2");
   });

@@ -252,6 +252,13 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
     }
     if (connectionState === "connected") {
       connectionState = "disconnected";
+    } else if (connectionState === "connecting") {
+      connectionState = "error";
+      lastError = lastError || "连接中断，请核对 8 位配对码或中继状态";
+    }
+    if (pendingPairResolve) {
+      pendingPairResolve({ ok: false, error: lastError || "配对连接已断开，请核对配对码重试" });
+      pendingPairResolve = null;
     }
     updateBadge("off");
     void loadCredentials().then((c) => {
@@ -339,6 +346,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         setTimeout(() => {
           if (pendingPairResolve === resolve) {
             pendingPairResolve = null;
+            if (connectionState === "connecting") {
+              connectionState = "error";
+            }
             resolve({ ok: false, error: "配对请求超时，请先运行 pond pair" });
           }
         }, 12_000);

@@ -4,7 +4,7 @@ import {
   resolveEffectiveLocale,
   type EffectiveLocale,
 } from "../shared/i18n";
-import { formatPairingCode, type PondRuntimeStatus } from "../shared/protocol";
+import { formatPairingCode, normalizePairingCode, type PondRuntimeStatus } from "../shared/protocol";
 import { loadSettings, saveSettings, sendRuntimeMessage } from "../shared/storage";
 import { applyTheme, resolveEffectiveTheme } from "../shared/theme";
 import { initTooltips, showToast } from "./tooltip";
@@ -162,17 +162,20 @@ inputCode.addEventListener("input", () => {
 formPair.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const d = getDict(activeLocale);
-  const code = inputCode.value.trim();
-  if (code.length < 8) {
+  const clean = normalizePairingCode(inputCode.value);
+  if (clean.length !== 8) {
     showToast(d.toastEnterCode, true);
     return;
   }
+  const code = formatPairingCode(clean);
+  inputCode.value = code;
   const res = await sendRuntimeMessage<{ ok: boolean; error?: string }>({
     type: "pair_with_code",
     code,
   });
   if (!res.ok) {
     showToast(res.error || d.toastPairFail, true);
+    await refresh();
     return;
   }
   inputCode.value = "";

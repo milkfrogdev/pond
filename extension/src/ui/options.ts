@@ -9,6 +9,7 @@ import {
 } from "../shared/i18n";
 import {
   formatPairingCode,
+  normalizePairingCode,
   type ActivityLogItem,
   type IdleRecycleMinutes,
   type LocalePreference,
@@ -462,17 +463,20 @@ inputCode.addEventListener("input", () => {
 formPair.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const d = getDict(activeLocale);
-  const code = inputCode.value.trim();
-  if (code.length < 8) {
+  const clean = normalizePairingCode(inputCode.value);
+  if (clean.length !== 8) {
     showToast(d.toastEnterCode, true);
     return;
   }
+  const code = formatPairingCode(clean);
+  inputCode.value = code;
   const res = await sendRuntimeMessage<{ ok: boolean; error?: string }>({
     type: "pair_with_code",
     code,
   });
   if (!res.ok) {
     showToast(res.error || d.toastPairFail, true);
+    await refreshAll();
     return;
   }
   inputCode.value = "";
