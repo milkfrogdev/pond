@@ -545,8 +545,11 @@ async fn run_cli(
             for line in removed {
                 println!("Removed Pond entry from {line}");
             }
-            uninstall_windows_relay_task(&paths)?;
-            println!("Uninstalled Pond relay task.");
+            if uninstall_windows_relay_task(&paths, custom_home.as_deref())? {
+                println!("Uninstalled Pond relay task.");
+            } else {
+                println!("Skipped removing PondRelay task (owned by a different Pond home).");
+            }
             Ok(0)
         }
         Commands::Open { url, session, json } => {

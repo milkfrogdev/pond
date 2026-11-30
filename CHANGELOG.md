@@ -2,6 +2,18 @@
 
 All notable changes to Pond are documented in this file.
 
+## [Unreleased]
+
+### Improved
+- **Tab group UX & background tab protection**:
+  - Keep the Pond tab group pinned at the far left of the tab strip (immediately after pinned tabs) and display live tab counts (`Pond N`).
+  - Automatically collapse the Pond tab group whenever focus leaves it (unless a tab is actively waiting on human `handoff`), expand on `handoff`, and settle back after resuming.
+  - Mark agent-created tabs `autoDiscardable: false`, skip grouping popup windows, respect user-claimed tabs (pinned or dragged out of the group), block additional internal URL schemes (`chrome-untrusted://`, `chrome-search://`, `filesystem:`), and guard against oversized WebSocket payloads (>32 MB).
+- **Windows background relay & Task Scheduler reliability**:
+  - Register `PondRelay` via current-user scoped `Register-ScheduledTask` (`-AtLogOn -User`, `-RunLevel Limited`, battery-safe, unlimited execution time `PT0S`) so `pond install` / `pond relay install` works without Administrator elevation.
+  - Protect the user's primary `PondRelay` task when running `pond --home <sandbox> uninstall`.
+  - Prefer starting the registered `PondRelay` task on default Windows installs (immune to parent Job Object termination), falling back to native Win32 `CreateProcessW` with `bInheritHandles = FALSE`, `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

@@ -58,10 +58,41 @@ function updateBadge(mode: "off" | "on" | "run" | "wait"): void {
   void chrome.action.setBadgeText({ text: spec.text });
 }
 
+const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
+
 function sendFrame(frame: ExtToRelay): void {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(frame));
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(frame);
+  } catch (err) {
+    if (frame.type === "cmd_result") {
+      const reason = err instanceof Error ? err.message : String(err);
+      socket.send(
+        JSON.stringify({
+          type: "cmd_result",
+          id: frame.id,
+          ok: false,
+          error: `Failed to serialize result: ${reason}`,
+        }),
+      );
+    }
+    return;
   }
+  if (serialized.length > MAX_WS_PAYLOAD_BYTES) {
+    if (frame.type === "cmd_result") {
+      socket.send(
+        JSON.stringify({
+          type: "cmd_result",
+          id: frame.id,
+          ok: false,
+          error: "Response payload exceeds 32 MB WebSocket safety limit; use a viewport screenshot or narrower scope.",
+        }),
+      );
+    }
+    return;
+  }
+  socket.send(serialized);
 }
 
 function scheduleReconnect(): void {
@@ -273,6 +304,7 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  hub.handleBrowserStartup();
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
   void connectRelayIfNeeded();
 });
@@ -309,15 +341,27 @@ chrome.tabs.onCreated.addListener((tab) => {
   void hub.handleTabCreated(tab);
 });
 
+chrome.tabs.onAttached.addListener((_tabId, attachInfo) => {
+  hub.handleTabAttached(attachInfo.newWindowId);
+});
+
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  hub.handleTabActivated(tabId, windowId);
+});
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading") {
-    hub.invalidateIsolatedContext(tabId);
-  }
+  hub.handleTabUpdated(tabId, changeInfo);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   hub.handleTabRemoved(tabId);
 });
+
+if (chrome.tabGroups?.onRemoved) {
+  chrome.tabGroups.onRemoved.addListener((group) => {
+    hub.handleTabGroupRemoved(group.id);
+  });
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const msg = message as Record<string, unknown>;
@@ -404,6 +448,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (msg.type === "settings_updated") {
       settings = await loadSettings();
       hub.updateSettings(settings);
+      void hub.syncAllGroupsAppearance();
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.close();
       }

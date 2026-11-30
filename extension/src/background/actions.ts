@@ -862,15 +862,7 @@ export async function dispatchAction(
   switch (method) {
     case "tabs_list": {
       const session = typeof params.session === "string" ? params.session : undefined;
-      let pondGroupCount = 0;
-      if (typeof chrome !== "undefined" && chrome.tabGroups?.query) {
-        try {
-          const groups = await chrome.tabGroups.query({ title: "Pond" });
-          pondGroupCount = groups.length;
-        } catch {
-          // ignore
-        }
-      }
+      const pondGroupCount = await hub.countPondGroups();
       return { tabs: await hub.listManagedTabs(session), pondGroupCount };
     }
     case "tabs_open": {
@@ -1159,17 +1151,8 @@ export async function dispatchAction(
         prevActiveTabId !== tabId
       ) {
         await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
-        if (
-          hub.getSettings().autoCollapseGroup &&
-          tabInfoBefore?.windowId !== undefined &&
-          chrome.tabGroups?.query
-        ) {
-          const groups = await chrome.tabGroups
-            .query({ windowId: tabInfoBefore.windowId, title: "Pond" })
-            .catch(() => []);
-          for (const g of groups) {
-            await chrome.tabGroups.update(g.id, { collapsed: true }).catch(() => {});
-          }
+        if (tabInfoBefore?.windowId !== undefined) {
+          await hub.collapseWindowGroupsUnlessActive(tabInfoBefore.windowId);
         }
       }
       const lastDialog = hub.getLastDialog(tabId);
@@ -1429,6 +1412,7 @@ export async function dispatchAction(
       const notifTitle = zh ? "Pond 需要人工接管" : "Pond handoff required";
       hub.setHandoffActive(tabId, true);
       try {
+        await hub.expandTabGroup(tabId);
         try {
           await chrome.tabs.update(tabId, { active: true });
         } catch {
@@ -1448,6 +1432,7 @@ export async function dispatchAction(
         return { resumed: true };
       } finally {
         hub.setHandoffActive(tabId, false);
+        void hub.settleTabGroup(tabId);
       }
     }
     case "extension_reload": {

@@ -284,6 +284,48 @@ pub fn render_direct_relay_args(port: u16, custom_pond_home: Option<&str>) -> St
     parts.join(" ")
 }
 
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Build the one-shot PowerShell registration command that creates a user-scoped
+/// Windows Scheduled Task directly invoking `pond.exe` (no wrapper script on disk),
+/// runnable without Administrator elevation, without battery interruption, and with
+/// unlimited execution duration (`PT0S`).
+pub fn render_windows_task_register_script(
+    exe_path: &Path,
+    port: u16,
+    custom_home: Option<&str>,
+) -> String {
+    let exe_q = ps_single_quote(&exe_path.to_string_lossy());
+    let args_q = ps_single_quote(&render_direct_relay_args(port, custom_home));
+    let task_q = ps_single_quote(RELAY_TASK_NAME);
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         $user = if ($env:USERDOMAIN) {{ \"$env:USERDOMAIN\\$env:USERNAME\" }} else {{ $env:USERNAME }}; \
+         $action = New-ScheduledTaskAction -Execute {exe_q} -Argument {args_q}; \
+         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; \
+         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited; \
+         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
+         Register-ScheduledTask -TaskName {task_q} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null"
+    )
+}
+
+#[cfg(windows)]
+fn resolve_powershell_exe() -> PathBuf {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
 #[cfg(windows)]
 pub fn is_windows_relay_task_installed() -> bool {
     Command::new("schtasks")
@@ -311,26 +353,25 @@ pub fn install_windows_relay_task(
     paths.ensure_dir().map_err(|e| e.to_string())?;
     let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
 
-    let direct_args = render_direct_relay_args(port, custom_home);
-    let tr_cmd = format!("\"{}\" {}", exe_path.to_string_lossy(), direct_args);
-
-    let out = Command::new("schtasks")
+    let script = render_windows_task_register_script(exe_path, port, custom_home);
+    let ps_exe = resolve_powershell_exe();
+    let out = Command::new(&ps_exe)
         .args([
-            "/Create",
-            "/F",
-            "/SC",
-            "ONLOGON",
-            "/TN",
-            RELAY_TASK_NAME,
-            "/TR",
-            &tr_cmd,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
         ])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("Failed to invoke schtasks: {e}"))?;
+        .map_err(|e| format!("Failed to invoke PowerShell for task registration: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("schtasks /Create failed: {stderr}"));
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("Register-ScheduledTask failed: {detail}"));
     }
     Ok(())
 }
@@ -370,20 +411,71 @@ pub fn start_windows_relay_task() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn uninstall_windows_relay_task(paths: &PondPaths) -> Result<(), String> {
-    let _ = Command::new("schtasks")
+pub fn uninstall_windows_relay_task(
+    paths: &PondPaths,
+    custom_home: Option<&str>,
+) -> Result<bool, String> {
+    let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
+    if let Some(home) = custom_home.map(str::trim).filter(|s| !s.is_empty()) {
+        // Protect the user's primary PondRelay task when running uninstall against an isolated --home sandbox.
+        let ps_exe = resolve_powershell_exe();
+        let task_q = ps_single_quote(RELAY_TASK_NAME);
+        let probe = Command::new(&ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$t = Get-ScheduledTask -TaskName {task_q} -ErrorAction SilentlyContinue; \
+                     if ($t) {{ ($t.Actions | ForEach-Object {{ $_.Arguments }}) -join ' ' }}"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(out) = probe {
+            let args_text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if !args_text.contains(&home.to_lowercase()) {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+
+    let deleted = Command::new("schtasks")
         .args(["/Delete", "/F", "/TN", RELAY_TASK_NAME])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    let _ = fs::remove_file(legacy_vbs_launcher_path(paths));
-    Ok(())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !deleted {
+        let ps_exe = resolve_powershell_exe();
+        let task_q = ps_single_quote(RELAY_TASK_NAME);
+        let _ = Command::new(&ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Unregister-ScheduledTask -TaskName {task_q} -Confirm:$false -ErrorAction SilentlyContinue"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(true)
 }
 
 #[cfg(not(windows))]
-pub fn uninstall_windows_relay_task(_paths: &PondPaths) -> Result<(), String> {
-    Ok(())
+pub fn uninstall_windows_relay_task(
+    _paths: &PondPaths,
+    _custom_home: Option<&str>,
+) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -443,5 +535,20 @@ mod tests {
 
         let custom = render_direct_relay_args(19900, Some(r"D:\data\pond"));
         assert_eq!(custom, "--home \"D:\\data\\pond\" serve --port 19900 --background");
+    }
+
+    #[test]
+    fn windows_task_script_uses_current_user_limited_unlimited_settings() {
+        let script = render_windows_task_register_script(
+            Path::new(r"C:\Users\O'Brien\Pond\pond.exe"),
+            19816,
+            None,
+        );
+        assert!(script.contains("New-ScheduledTaskTrigger -AtLogOn -User $user"));
+        assert!(script.contains("-RunLevel Limited"));
+        assert!(script.contains("-AllowStartIfOnBatteries"));
+        assert!(script.contains("-DontStopIfGoingOnBatteries"));
+        assert!(script.contains("([TimeSpan]::Zero)"));
+        assert!(script.contains(r"'C:\Users\O''Brien\Pond\pond.exe'"));
     }
 }
