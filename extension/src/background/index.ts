@@ -16,7 +16,7 @@ import { dispatchAction } from "./actions";
 import { DebuggerHub } from "./debugger";
 
 const EXT_VERSION =
-  (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version) || "0.1.0";
+  (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version) || "0.1.1";
 const KEEPALIVE_ALARM = "pond-keepalive";
 
 let settings: PondSettings = {

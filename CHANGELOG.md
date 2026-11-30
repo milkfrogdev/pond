@@ -2,7 +2,7 @@
 
 All notable changes to Pond are documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-11-30
 
 ### Improved
 - **Tab group UX & background tab protection**:
