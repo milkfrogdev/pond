@@ -76,7 +76,7 @@ async function main() {
   // 04: httpbin.org Chinese form submission & server POST echo
   await runSite(4, "httpbin.org/forms/post (ZH Form + Radio + Checkbox POST)", async (session) => {
     await client.cmd("navigate", { session, url: "https://httpbin.org/forms/post", wait_until: "load" }, 45_000);
-    await client.cmd("fill", { session, target: "input[name='custname']", value: "WhiteBox" });
+    await client.cmd("fill", { session, target: "input[name='custname']", value: "白盒测试" });
     await client.cmd("fill", { session, target: "input[name='custemail']", value: "pond@example.com" });
     await client.cmd("fill", { session, target: "textarea[name='comments']", value: "Pond 纯 CDP 真实表单提交回归" });
     await client.cmd("click", { session, target: "input[name='size'][value='medium']" });
@@ -84,7 +84,7 @@ async function main() {
     await client.cmd("click", { session, target: "button" });
     await client.cmd("wait", { session, target: "pre", timeout_ms: 15_000 });
     const res = await client.cmd("eval", { session, value: "document.body.innerText" });
-    assert(res.value.includes("WhiteBox"), "POST echo missing custname");
+    assert(res.value.includes("白盒测试"), "POST echo missing custname");
     assert(res.value.includes("medium") && res.value.includes("cheese"), "POST echo missing radio/checkbox");
     return "POST echoed all fields";
   });

@@ -23,7 +23,7 @@ Pond operates over pure Chrome DevTools Protocol (`chrome.debugger`) with zero `
 * `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `notifications`, and `<all_urls>` so agents can interact only with tabs you open or explicitly adopt.
 
 ### 4. Contact
-Questions or security reports: `353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab/pond`
+Questions or security reports: GitHub Issues / Security Advisories — `https://github.com/whiteboxlab/pond`
 
 ---
 
@@ -35,4 +35,4 @@ Pond 是由 WhiteBox（`whiteboxlab`）开源的本地优先浏览器桥接扩�
 2. **仅本机回环通信**：所有指令、交互快照与导出数据仅在本机 `127.0.0.1` 回环地址上流转于扩展与你本机运行的 `pond` 进程之间。
 3. **最小权限集**：Pond 采用纯 CDP 架构，不申请 `scripting` 与 `webNavigation` 权限，仅保留 `debugger`、`tabs`、`tabGroups`、`storage`、`alarms`、`notifications` 与 `<all_urls>`，并显式拦截 `chrome://`、`edge://`、`file://` 等内部协议。
 4. **本地存储内容**：仅在本机保存一次性配对密钥、外观/语言偏好与最近 50 条操作记录（可随时一键清空）。
-5. **联系方式**：`353775521+whiteboxlab@users.noreply.github.com` / `https://github.com/whiteboxlab/pond`
+5. **联系方式**：GitHub Issues / Security Advisories — `https://github.com/whiteboxlab/pond`

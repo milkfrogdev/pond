@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import os
 import pathlib
 from fontTools import subset
 
 EXT_ROOT = pathlib.Path(__file__).resolve().parents[1]
-FONT_SRC_DIR = pathlib.Path(r"D:\study\font-showcase\fonts")
+FONT_SRC_DIR = pathlib.Path(os.environ.get("POND_FONT_SRC_DIR", str(EXT_ROOT / "fonts-src")))
 FONT_OUT_DIR = EXT_ROOT / "public" / "fonts"
 
 SCAN_PATHS = [

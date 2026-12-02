@@ -16,4 +16,4 @@ Pond is designed to run strictly on your local machine (`127.0.0.1`) with explic
 
 Please do **not** open a public GitHub Issue for security vulnerabilities.
 
-Email details and reproduction steps to **353775521+whiteboxlab@users.noreply.github.com** (or use GitHub Private Vulnerability Reporting on `whiteboxlab/pond`). You will receive an acknowledgement within 72 hours.
+Please report security vulnerabilities via GitHub Private Vulnerability Reporting (Security Advisories) on `whiteboxlab/pond` (`https://github.com/whiteboxlab/pond/security/advisories/new`). You will receive an acknowledgement within 72 hours.
