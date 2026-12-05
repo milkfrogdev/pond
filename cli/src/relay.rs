@@ -13,9 +13,10 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
@@ -32,6 +33,34 @@ use crate::protocol::{
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const PAIR_TTL_SECS: u64 = 600;
 const ACTIVITY_CAP: usize = 100;
+const WS_PING_INTERVAL_SECS: u64 = 15;
+const WS_LIVENESS_TIMEOUT_SECS: u64 = 45;
+const WS_MAX_FRAME_BYTES: usize = 34 * 1024 * 1024;
+
+struct NoDelayTcpListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
 
 struct PendingPair {
     code: String,
@@ -42,8 +71,13 @@ struct PendingPair {
 struct ConnectedBrowser {
     conn_id: String,
     info: ConnectedBrowserInfo,
-    last_active_at: Instant,
+    last_active_ms: AtomicU64,
     tx: mpsc::UnboundedSender<RelayToExt>,
+}
+
+struct PendingCommand {
+    conn_id: String,
+    tx: oneshot::Sender<CommandResponse>,
 }
 
 type SharedRelay = Arc<RelayInnerState>;
@@ -51,15 +85,44 @@ type SharedRelay = Arc<RelayInnerState>;
 struct RelayInnerState {
     relay_token: String,
     paths: PondPaths,
+    boot_at: Instant,
+    cmd_seq: AtomicU64,
     port: RwLock<u16>,
     pending_pair: RwLock<Option<PendingPair>>,
     browsers: RwLock<HashMap<String, ConnectedBrowser>>,
-    pending_cmds: RwLock<HashMap<String, oneshot::Sender<CommandResponse>>>,
+    pending_cmds: RwLock<HashMap<String, PendingCommand>>,
     activity_log: RwLock<VecDeque<ActivityEntry>>,
     shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
 }
 
 impl RelayInnerState {
+    fn elapsed_ms(&self) -> u64 {
+        self.boot_at.elapsed().as_millis() as u64
+    }
+
+    fn next_cmd_id(&self) -> String {
+        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("c-{seq}")
+    }
+
+    async fn fail_pending_for_conn(&self, conn_id: &str, reason: &str) {
+        let mut pending = self.pending_cmds.write().await;
+        let dead_keys: Vec<String> = pending
+            .iter()
+            .filter(|(_, entry)| entry.conn_id == conn_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in dead_keys {
+            if let Some(entry) = pending.remove(&key) {
+                let _ = entry.tx.send(CommandResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(reason.to_string()),
+                });
+            }
+        }
+    }
+
     async fn push_activity(&self, entry: ActivityEntry) {
         let mut log = self.activity_log.write().await;
         if log.len() >= ACTIVITY_CAP {
@@ -187,23 +250,21 @@ async fn handle_cmd(
     Json(req): Json<CommandRequest>,
 ) -> (StatusCode, Json<CommandResponse>) {
     let started = Instant::now();
-    let (browser_id, tx) = {
-        let mut browsers = state.browsers.write().await;
-        let picked_id = match &req.browser_id {
-            Some(id) if browsers.contains_key(id) => Some(id.clone()),
-            Some(_) => None,
+    let (browser_id, conn_id, tx) = {
+        let browsers = state.browsers.read().await;
+        let picked = match &req.browser_id {
+            Some(id) => browsers.get(id).map(|b| (id.clone(), b)),
             None => browsers
                 .iter()
-                .max_by_key(|(_, b)| b.last_active_at)
-                .map(|(id, _)| id.clone()),
+                .max_by_key(|(_, b)| b.last_active_ms.load(Ordering::Relaxed))
+                .map(|(id, b)| (id.clone(), b)),
         };
-        let picked = picked_id.and_then(|id| {
-            let b = browsers.get_mut(&id)?;
-            b.last_active_at = Instant::now();
-            Some((id, b.tx.clone()))
-        });
         match picked {
-            Some(pair) => pair,
+            Some((id, b)) => {
+                b.last_active_ms
+                    .store(state.elapsed_ms(), Ordering::Relaxed);
+                (id, b.conn_id.clone(), b.tx.clone())
+            }
             None => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -220,13 +281,15 @@ async fn handle_cmd(
         }
     };
 
-    let cmd_id = random_hex(12);
+    let cmd_id = state.next_cmd_id();
     let (resp_tx, resp_rx) = oneshot::channel();
-    state
-        .pending_cmds
-        .write()
-        .await
-        .insert(cmd_id.clone(), resp_tx);
+    state.pending_cmds.write().await.insert(
+        cmd_id.clone(),
+        PendingCommand {
+            conn_id,
+            tx: resp_tx,
+        },
+    );
 
     if tx
         .send(RelayToExt::Cmd {
@@ -291,7 +354,9 @@ async fn handle_ws_upgrade(
         }
     }
 
-    ws.on_upgrade(move |socket| handle_ws_connection(state, socket))
+    ws.max_message_size(WS_MAX_FRAME_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_ws_connection(state, socket))
 }
 
 async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
@@ -330,12 +395,16 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
         }
     };
 
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
     ping_interval.tick().await;
+    let mut last_rx = Instant::now();
 
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
+                if last_rx.elapsed() > Duration::from_secs(WS_LIVENESS_TIMEOUT_SECS) {
+                    break;
+                }
                 if out_tx.send(RelayToExt::Ping { ts: now_unix_millis() }).is_err() {
                     break;
                 }
@@ -343,17 +412,21 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
+                        last_rx = Instant::now();
                         if let Ok(parsed) = serde_json::from_str::<ExtToRelay>(&txt) {
                             match parsed {
                                 ExtToRelay::CmdResult { id, ok, result, error } => {
                                     if let Some(waiter) = state.pending_cmds.write().await.remove(&id) {
-                                        let _ = waiter.send(CommandResponse { ok, result, error });
+                                        let _ = waiter.tx.send(CommandResponse { ok, result, error });
                                     }
                                 }
                                 ExtToRelay::Pong { .. } => {}
                                 _ => {}
                             }
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_rx = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
@@ -371,6 +444,12 @@ async fn handle_ws_connection(state: SharedRelay, socket: WebSocket) {
             browsers.remove(&authed_browser_id);
         }
     }
+    state
+        .fail_pending_for_conn(
+            &conn_id,
+            "Browser extension disconnected while executing command",
+        )
+        .await;
     writer.abort();
 }
 
@@ -424,7 +503,7 @@ async fn authenticate_first_frame(
             let browser_id = format!("br-{}", random_hex(6));
             let shared_secret = random_hex(32);
             let now_str = now_rfc3339_utc();
-            let now_inst = Instant::now();
+            let now_ms = state.elapsed_ms();
             let mut store = PairedStore::load(&state.paths.paired_browsers_path).unwrap_or_default();
             store.upsert(PairedBrowser {
                 browser_id: browser_id.clone(),
@@ -450,7 +529,7 @@ async fn authenticate_first_frame(
                         extension_version,
                         connected_at: now_str,
                     },
-                    last_active_at: now_inst,
+                    last_active_ms: AtomicU64::new(now_ms),
                     tx: out_tx.clone(),
                 },
             );
@@ -479,7 +558,7 @@ async fn authenticate_first_frame(
                 return None;
             }
             let now_str = now_rfc3339_utc();
-            let now_inst = Instant::now();
+            let now_ms = state.elapsed_ms();
             record.last_seen_at = now_str.clone();
             record.browser_name = browser_name.clone();
             record.extension_version = extension_version.clone();
@@ -498,7 +577,7 @@ async fn authenticate_first_frame(
                         extension_version,
                         connected_at: now_str,
                     },
-                    last_active_at: now_inst,
+                    last_active_ms: AtomicU64::new(now_ms),
                     tx: out_tx.clone(),
                 },
             );
@@ -523,6 +602,8 @@ pub async fn start_relay_server(
     let state = Arc::new(RelayInnerState {
         relay_token,
         paths,
+        boot_at: Instant::now(),
+        cmd_seq: AtomicU64::new(0),
         port: RwLock::new(addr.port()),
         pending_pair: RwLock::new(None),
         browsers: RwLock::new(HashMap::new()),
@@ -532,8 +613,9 @@ pub async fn start_relay_server(
     });
 
     let app = build_router(state);
+    let nodelay_listener = NoDelayTcpListener(listener);
     let handle = tokio::spawn(async move {
-        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let server = axum::serve(nodelay_listener, app).with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_rx => {}
                 _ = &mut ext_shutdown_rx => {}
@@ -828,6 +910,83 @@ mod tests {
             RelayToExt::PairErr { .. }
         ));
 
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ws_disconnect_fails_in_flight_commands_immediately() {
+        let dir = TempDir::new().unwrap();
+        let paths = PondPaths::from_home(dir.path().to_path_buf());
+        let (addr, shutdown_tx, handle) = start_relay_server(paths.clone(), 0).await.unwrap();
+        let token = load_or_create_relay_token(&paths).unwrap();
+        let base_http = format!("http://{addr}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let pair_resp: PairStartResponse = http
+            .post(format!("{base_http}/api/pair/start"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let _ = ws_rx.next().await.unwrap().unwrap();
+        ws_tx
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&ExtToRelay::PairRequest {
+                    code: pair_resp.code,
+                    browser_name: "Chrome".to_string(),
+                    extension_version: "0.2.0".to_string(),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await.unwrap().unwrap();
+
+        // Drop WS right after receiving the command without replying
+        let dropper = tokio::spawn(async move {
+            let _ = ws_rx.next().await;
+            drop(ws_tx);
+            drop(ws_rx);
+        });
+
+        let t0 = Instant::now();
+        let resp: CommandResponse = http
+            .post(format!("{base_http}/api/cmd"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&CommandRequest {
+                browser_id: None,
+                method: "wait".to_string(),
+                params: serde_json::json!({ "target": "#never" }),
+                timeout_ms: Some(15_000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!resp.ok);
+        assert!(
+            resp.error
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("disconnected")
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected immediate fail-fast on disconnect, took {elapsed:?}"
+        );
+
+        let _ = dropper.await;
         let _ = shutdown_tx.send(());
         let _ = handle.await;
     }

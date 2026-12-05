@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatPondGroupTitle,
   isPondGroupTitle,
+  isRestrictedWebStoreUrl,
   isUrlAllowed,
 } from "../src/background/debugger";
 
@@ -30,5 +31,12 @@ describe("debugger helpers", () => {
     expect(isUrlAllowed("chrome-search://local-ntp")).toBe(false);
     expect(isUrlAllowed("filesystem:https://example.com/temporary/a.txt")).toBe(false);
     expect(isUrlAllowed("file:///C:/Windows/win.ini")).toBe(false);
+  });
+
+  it("identifies browser extension store URLs restricted by Chrome debugger", () => {
+    expect(isRestrictedWebStoreUrl("https://chromewebstore.google.com/category/extensions")).toBe(true);
+    expect(isRestrictedWebStoreUrl("https://chrome.google.com/webstore/detail/xyz")).toBe(true);
+    expect(isRestrictedWebStoreUrl("https://microsoftedge.microsoft.com/addons/detail/abc")).toBe(true);
+    expect(isRestrictedWebStoreUrl("https://chrome-stats.com/chrome/top")).toBe(false);
   });
 });

@@ -331,6 +331,53 @@ const PAGES = {
   <main><h1>Opened via target=_blank</h1><p id="popup-marker">POPUP_TAB_READY_2026</p></main>
 </body>
 </html>`,
+
+  "/precision": `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Precision & Batch Fixture</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+    #inner-drawer { height: 180px; overflow-y: auto; border: 1px solid #cbd5e1; margin-top: 12px; }
+    .drawer-tall { height: 1400px; padding: 12px; }
+  </style>
+</head>
+<body>
+  <nav><a href="/nav-noise">Navigation Noise</a></nav>
+  <a href="/skip" class="sr-only">Skip hidden ghost</a>
+  <article id="prec-article">
+    <h1>Precision Guide</h1>
+    <p>Visit <a href="/page-b">Page B Link</a> for details.</p>
+  </article>
+  <section id="prec-controls">
+    <label for="prec-email">Work Email</label>
+    <input id="prec-email" type="text" required />
+    <div id="prec-aria-chk" role="checkbox" aria-checked="true" tabindex="0">Remember me</div>
+    <div id="outer-wrap">
+      <div>
+        <span>Wrapper noise</span>
+        <button id="prec-go-btn" type="button">Submit Order</button>
+      </div>
+    </div>
+    <div id="prec-click-out">idle</div>
+    <a id="lnk-prevented-blank" href="/popup-target" target="_blank">Prevented Blank Link</a>
+    <div id="prevented-out">idle</div>
+    <div id="inner-drawer"><div class="drawer-tall">Scrollable Drawer Top</div></div>
+  </section>
+  <script>
+    document.getElementById("outer-wrap").addEventListener("click", (e) => {
+      document.getElementById("prec-click-out").textContent =
+        e.target.id === "prec-go-btn" ? "exact:prec-go-btn" : "wrong:" + (e.target.id || e.target.tagName);
+    });
+    document.getElementById("lnk-prevented-blank").addEventListener("click", (e) => {
+      e.preventDefault();
+      document.getElementById("prevented-out").textContent = "prevented-ok";
+    });
+  </script>
+</body>
+</html>`,
 };
 
 export function startFixtureServer() {

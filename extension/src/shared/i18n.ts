@@ -176,6 +176,8 @@ const MESSAGES = {
       capture_arm: "准备捕获文件下载",
       capture_read: "读取下载数据",
       handoff: "等待人工接管确认",
+      batch: "批量执行页面操作",
+      fetch_many: "并发采集多页面",
     } as Record<string, string>,
   },
   en: {
@@ -338,6 +340,8 @@ const MESSAGES = {
       capture_arm: "Arm Blob capture",
       capture_read: "Read captured Blob",
       handoff: "Human handoff",
+      batch: "Run batched actions",
+      fetch_many: "Parallel fetch pages",
     } as Record<string, string>,
   },
 } as const;

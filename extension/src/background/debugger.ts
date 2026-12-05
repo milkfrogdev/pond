@@ -1,4 +1,5 @@
 import type { ManagedTabInfo, PondSettings } from "../shared/protocol";
+import { installPondPageRuntime, POND_RT_VERSION, type PondPageRuntime } from "./page-runtime";
 
 const BLOCKED_SCHEMES = [
   "chrome://",
@@ -13,11 +14,23 @@ const BLOCKED_SCHEMES = [
   "about:config",
 ];
 
+const RESTRICTED_STORE_HOSTS = [
+  "chromewebstore.google.com",
+  "chrome.google.com/webstore",
+  "microsoftedge.microsoft.com/addons",
+];
+
 const SESSION_STATE_KEY = "pond_hub_state_v1";
+const RUNTIME_INSTALL_EXPR = `(${installPondPageRuntime.toString()})(${POND_RT_VERSION})`;
 
 export function isUrlAllowed(url: string): boolean {
   const lower = url.trim().toLowerCase();
   return !BLOCKED_SCHEMES.some((prefix) => lower.startsWith(prefix));
+}
+
+export function isRestrictedWebStoreUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return RESTRICTED_STORE_HOSTS.some((marker) => lower.includes(marker));
 }
 
 export function isPondGroupTitle(title?: string): boolean {
@@ -51,6 +64,9 @@ export interface OpenedChildTab {
   session: string;
 }
 
+export type WaitUntilMode = "domcontentloaded" | "load" | "networkidle" | "commit";
+export type CompositorState = "unknown" | "active" | "suspended";
+
 interface InternalTabRecord {
   tabId: number;
   session: string;
@@ -78,6 +94,17 @@ interface IsolatedWorldEntry {
   contextId: number;
 }
 
+interface NavTracker {
+  epoch: number;
+  domContentEpoch: number;
+  loadEpoch: number;
+  mainFrameId?: string;
+  lastNavigatedUrl?: string;
+  inFlightRequests: Set<string>;
+  networkRefCount: number;
+  waiters: Set<() => void>;
+}
+
 interface CdpEvalResponse {
   result?: {
     type?: string;
@@ -98,12 +125,24 @@ export class DebuggerHub {
   private groupLocksByWindow = new Map<number, Promise<void>>();
   private keepFirstTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private recountTimer: ReturnType<typeof setTimeout> | undefined;
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private closingTabIds = new Set<number>();
+
+  // Per-tab / per-session coalescing locks prevent race conditions under concurrency.
+  private attachLocks = new Map<number, Promise<void>>();
+  private isolatedContextLocks = new Map<number, Promise<number>>();
+  private sessionCreateLocks = new Map<string, Promise<number>>();
+
   private isolatedContexts = new Map<number, IsolatedWorldEntry>();
-  private warmedTabs = new Set<number>();
+  private runtimeInstalledCtx = new Map<number, number>();
+  private compositorStates = new Map<number, CompositorState>();
+  private navTrackers = new Map<number, NavTracker>();
+
   private nextDialogPolicy = new Map<number, DialogPolicy>();
   private lastDialogByTab = new Map<number, DialogRecord>();
   private openedChildrenByOpener = new Map<number, number[]>();
+  private childTabWaiters = new Map<number, Set<() => void>>();
+
   private settings: PondSettings;
   private hydratePromise: Promise<void> | null = null;
 
@@ -137,38 +176,51 @@ export class DebuggerHub {
         this.groupIdsByWindow.set(winId, grpId);
       }
 
-      for (const rec of saved.tabs || []) {
-        try {
-          const info = await chrome.tabs.get(rec.tabId);
-          if (info.id !== undefined) {
-            this.tabsById.set(rec.tabId, {
-              tabId: rec.tabId,
-              session: rec.session,
-              adopted: rec.adopted,
-              attached: false,
-              handoffActive: rec.handoffActive,
-              grouped:
-                rec.grouped ??
-                (info.groupId !== undefined &&
-                  chrome.tabGroups !== undefined &&
-                  info.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE),
-              lastUsedAt: rec.lastUsedAt,
-            });
-            if (!this.sessionTabId.has(rec.session)) {
-              this.sessionTabId.set(rec.session, rec.tabId);
+      // Parallelize tab liveness queries instead of serializing N roundtrips
+      const records = saved.tabs || [];
+      await Promise.all(
+        records.map(async (rec) => {
+          try {
+            const info = await chrome.tabs.get(rec.tabId);
+            if (info.id !== undefined) {
+              this.tabsById.set(rec.tabId, {
+                tabId: rec.tabId,
+                session: rec.session,
+                adopted: rec.adopted,
+                attached: false,
+                handoffActive: rec.handoffActive,
+                grouped:
+                  rec.grouped ??
+                  (info.groupId !== undefined &&
+                    chrome.tabGroups !== undefined &&
+                    info.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE),
+                lastUsedAt: rec.lastUsedAt,
+              });
+              if (!this.sessionTabId.has(rec.session)) {
+                this.sessionTabId.set(rec.session, rec.tabId);
+              }
             }
+          } catch {
+            // Tab was closed while SW was suspended
           }
-        } catch {
-          // Tab was closed while SW was suspended
-        }
-      }
-      await this.persistSessionState();
+        }),
+      );
+      this.schedulePersistSessionState();
     } catch {
       // Non-fatal: start fresh in memory
     }
   }
 
-  private async persistSessionState(): Promise<void> {
+  private schedulePersistSessionState(): void {
+    if (typeof chrome === "undefined" || !chrome.storage?.session) return;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.persistSessionStateNow();
+    }, 120);
+  }
+
+  private async persistSessionStateNow(): Promise<void> {
     if (typeof chrome === "undefined" || !chrome.storage?.session) return;
     try {
       const payload: PersistedHubState = {
@@ -197,7 +249,7 @@ export class DebuggerHub {
     if (rec) {
       rec.handoffActive = active;
       rec.lastUsedAt = Date.now();
-      void this.persistSessionState();
+      this.schedulePersistSessionState();
     }
   }
 
@@ -208,15 +260,378 @@ export class DebuggerHub {
     }
   }
 
+  getCompositorState(tabId: number): CompositorState {
+    return this.compositorStates.get(tabId) ?? "unknown";
+  }
+
+  markCompositorActive(tabId: number): void {
+    this.compositorStates.set(tabId, "active");
+  }
+
+  markCompositorSuspended(tabId: number): void {
+    this.compositorStates.set(tabId, "suspended");
+  }
+
   invalidateIsolatedContext(tabId: number): void {
     this.isolatedContexts.delete(tabId);
+    this.runtimeInstalledCtx.delete(tabId);
   }
 
   invalidateTabFrameState(tabId: number): void {
     this.isolatedContexts.delete(tabId);
-    this.warmedTabs.delete(tabId);
+    this.runtimeInstalledCtx.delete(tabId);
   }
 
+  // ---------- Event-Driven Navigation & Network Tracker ----------
+  private getOrCreateNavTracker(tabId: number): NavTracker {
+    let nav = this.navTrackers.get(tabId);
+    if (!nav) {
+      nav = {
+        epoch: 0,
+        domContentEpoch: 0,
+        loadEpoch: 0,
+        inFlightRequests: new Set<string>(),
+        networkRefCount: 0,
+        waiters: new Set<() => void>(),
+      };
+      this.navTrackers.set(tabId, nav);
+    }
+    return nav;
+  }
+
+  private notifyNavWaiters(nav: NavTracker): void {
+    for (const cb of nav.waiters) {
+      cb();
+    }
+  }
+
+  getNavEpoch(tabId: number): number {
+    return this.getOrCreateNavTracker(tabId).epoch;
+  }
+
+  handleDebuggerEvent(
+    tabId: number,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (method === "Page.javascriptDialogOpening") {
+      void this.handleJavaScriptDialogOpening(
+        tabId,
+        params as { type?: string; message?: string; defaultPrompt?: string; url?: string },
+      );
+      return;
+    }
+
+    const nav = this.getOrCreateNavTracker(tabId);
+
+    if (method === "Page.frameStartedLoading") {
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      if (!nav.mainFrameId || !frameId || frameId === nav.mainFrameId) {
+        nav.epoch += 1;
+        nav.inFlightRequests.clear();
+        this.notifyNavWaiters(nav);
+      }
+      return;
+    }
+
+    if (method === "Page.frameNavigated") {
+      const frame = params.frame as { id?: string; parentId?: string; url?: string } | undefined;
+      if (frame && !frame.parentId) {
+        this.invalidateIsolatedContext(tabId);
+        if (frame.id) nav.mainFrameId = frame.id;
+        if (frame.url) nav.lastNavigatedUrl = frame.url;
+        if (nav.epoch === 0) nav.epoch = 1;
+        this.notifyNavWaiters(nav);
+      }
+      return;
+    }
+
+    if (method === "Page.navigatedWithinDocument") {
+      const url = typeof params.url === "string" ? params.url : undefined;
+      if (url) nav.lastNavigatedUrl = url;
+      nav.epoch += 1;
+      nav.domContentEpoch = nav.epoch;
+      nav.loadEpoch = nav.epoch;
+      this.notifyNavWaiters(nav);
+      return;
+    }
+
+    if (method === "Page.domContentEventFired") {
+      if (nav.epoch === 0) nav.epoch = 1;
+      nav.domContentEpoch = Math.max(nav.domContentEpoch, nav.epoch);
+      this.notifyNavWaiters(nav);
+      return;
+    }
+
+    if (method === "Page.loadEventFired") {
+      if (nav.epoch === 0) nav.epoch = 1;
+      nav.domContentEpoch = Math.max(nav.domContentEpoch, nav.epoch);
+      nav.loadEpoch = Math.max(nav.loadEpoch, nav.epoch);
+      this.notifyNavWaiters(nav);
+      return;
+    }
+
+    if (method === "Network.requestWillBeSent") {
+      const reqId = typeof params.requestId === "string" ? params.requestId : "";
+      const rType = typeof params.type === "string" ? params.type : "";
+      // Exclude persistent streaming transports that never finish
+      if (reqId && rType !== "WebSocket" && rType !== "EventSource") {
+        nav.inFlightRequests.add(reqId);
+      }
+      return;
+    }
+
+    if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
+      const reqId = typeof params.requestId === "string" ? params.requestId : "";
+      if (reqId && nav.inFlightRequests.delete(reqId) && nav.inFlightRequests.size === 0) {
+        this.notifyNavWaiters(nav);
+      }
+    }
+  }
+
+  async enableNetworkTracking(tabId: number): Promise<() => Promise<void>> {
+    const nav = this.getOrCreateNavTracker(tabId);
+    nav.networkRefCount += 1;
+    if (nav.networkRefCount === 1) {
+      nav.inFlightRequests.clear();
+      await this.sendCdp(tabId, "Network.enable", {}, 8_000).catch(() => {});
+    }
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      nav.networkRefCount = Math.max(0, nav.networkRefCount - 1);
+      if (nav.networkRefCount === 0) {
+        nav.inFlightRequests.clear();
+        await this.sendCdp(tabId, "Network.disable", {}, 5_000).catch(() => {});
+      }
+    };
+  }
+
+  async waitForNetworkIdle(
+    tabId: number,
+    timeoutMs = 15_000,
+    quietMs = 400,
+  ): Promise<void> {
+    const release = await this.enableNetworkTracking(tabId);
+    const nav = this.getOrCreateNavTracker(tabId);
+    try {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let quietTimer: ReturnType<typeof setTimeout> | undefined;
+        let maxTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const finish = () => {
+          if (done) return;
+          done = true;
+          nav.waiters.delete(onSignal);
+          if (quietTimer) clearTimeout(quietTimer);
+          if (maxTimer) clearTimeout(maxTimer);
+          resolve();
+        };
+
+        const checkQuiet = () => {
+          if (done) return;
+          if (nav.inFlightRequests.size === 0) {
+            if (!quietTimer) {
+              quietTimer = setTimeout(() => {
+                if (nav.inFlightRequests.size === 0) {
+                  finish();
+                } else {
+                  quietTimer = undefined;
+                }
+              }, quietMs);
+            }
+          } else if (quietTimer) {
+            clearTimeout(quietTimer);
+            quietTimer = undefined;
+          }
+        };
+
+        const onSignal = () => checkQuiet();
+        nav.waiters.add(onSignal);
+        maxTimer = setTimeout(finish, Math.max(500, timeoutMs));
+        checkQuiet();
+      });
+    } finally {
+      await release();
+    }
+  }
+
+  async waitForNavigation(
+    tabId: number,
+    waitUntil: WaitUntilMode,
+    startEpoch: number,
+    prevUrl: string,
+    isNewTab: boolean,
+    timeoutMs = 30_000,
+  ): Promise<void> {
+    const nav = this.getOrCreateNavTracker(tabId);
+    const deadline = Date.now() + Math.max(500, timeoutMs);
+    const releaseNetwork =
+      waitUntil === "networkidle" ? await this.enableNetworkTracking(tabId) : null;
+
+    try {
+      const baseWait: "commit" | "domcontentloaded" | "load" =
+        waitUntil === "networkidle" ? "domcontentloaded" : waitUntil;
+
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let sawTransition = isNewTab;
+        let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+        let maxTimer: ReturnType<typeof setTimeout> | undefined;
+        let checkRunning = false;
+
+        const finish = () => {
+          if (done) return;
+          done = true;
+          nav.waiters.delete(onNavEvent);
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          if (maxTimer) clearTimeout(maxTimer);
+          resolve();
+        };
+
+        const checkCdpState = (): boolean => {
+          if (nav.epoch > startEpoch) {
+            sawTransition = true;
+            if (baseWait === "commit") return true;
+            if (baseWait === "domcontentloaded" && nav.domContentEpoch >= nav.epoch) return true;
+            if (baseWait === "load" && nav.loadEpoch >= nav.epoch) return true;
+          }
+          return false;
+        };
+
+        const probeTab = async () => {
+          if (done || checkRunning) return;
+          if (checkCdpState()) {
+            finish();
+            return;
+          }
+          checkRunning = true;
+          try {
+            const info = await chrome.tabs.get(tabId);
+            const curUrl = info.url || "";
+            if (!curUrl || curUrl.startsWith("about:blank")) return;
+            if (curUrl !== prevUrl) sawTransition = true;
+
+            if (baseWait === "commit" && sawTransition) {
+              finish();
+              return;
+            }
+            if (info.status === "complete" && sawTransition) {
+              finish();
+              return;
+            }
+            if (baseWait === "domcontentloaded" && sawTransition) {
+              const ready = await this.evalExpr<string>(
+                tabId,
+                "document.readyState",
+                "MAIN",
+                true,
+                false,
+                3_000,
+              ).catch(() => "");
+              if (ready === "interactive" || ready === "complete") {
+                finish();
+              }
+            }
+          } catch {
+            // Tab transitioning
+          } finally {
+            checkRunning = false;
+          }
+        };
+
+        const onNavEvent = () => {
+          if (checkCdpState()) {
+            finish();
+          }
+        };
+
+        const onUpdated = (updatedId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
+          if (updatedId !== tabId) return;
+          if (changeInfo.status === "loading" || (changeInfo.url && changeInfo.url !== prevUrl)) {
+            sawTransition = true;
+          }
+          if (changeInfo.status === "complete" && sawTransition) {
+            finish();
+          } else if (baseWait === "commit" && sawTransition) {
+            finish();
+          }
+        };
+
+        nav.waiters.add(onNavEvent);
+        chrome.tabs.onUpdated.addListener(onUpdated);
+        maxTimer = setTimeout(finish, Math.max(500, deadline - Date.now()));
+
+        // Safety fallback for fast/cached loads or same-hash no-op navigations that miss events
+        let probeStep = 0;
+        const probeDelays = isNewTab ? [25, 50, 90, 150, 220] : [50, 90, 150, 220];
+        const scheduleProbe = () => {
+          const delayMs = probeDelays[Math.min(probeStep, probeDelays.length - 1)];
+          probeStep += 1;
+          fallbackTimer = setTimeout(() => {
+            if (done) return;
+            if (!sawTransition && Date.now() - (deadline - timeoutMs) >= 650) {
+              sawTransition = true;
+            }
+            void probeTab().then(() => {
+              if (!done) scheduleProbe();
+            });
+          }, delayMs);
+        };
+
+        if (checkCdpState()) {
+          finish();
+          return;
+        }
+        if (isNewTab) {
+          void probeTab();
+        }
+        scheduleProbe();
+      });
+
+      if (waitUntil === "networkidle") {
+        const remaining = deadline - Date.now();
+        if (remaining > 200) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            let quietTimer: ReturnType<typeof setTimeout> | undefined;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              nav.waiters.delete(check);
+              if (quietTimer) clearTimeout(quietTimer);
+              clearTimeout(capTimer);
+              resolve();
+            };
+            const check = () => {
+              if (done) return;
+              if (nav.inFlightRequests.size === 0) {
+                if (!quietTimer) {
+                  quietTimer = setTimeout(() => {
+                    if (nav.inFlightRequests.size === 0) finish();
+                    else quietTimer = undefined;
+                  }, 400);
+                }
+              } else if (quietTimer) {
+                clearTimeout(quietTimer);
+                quietTimer = undefined;
+              }
+            };
+            nav.waiters.add(check);
+            const capTimer = setTimeout(finish, Math.min(remaining, 12_000));
+            check();
+          });
+        }
+      }
+    } finally {
+      if (releaseNetwork) await releaseNetwork();
+    }
+  }
+
+  // ---------- Dialogs ----------
   setNextDialogPolicy(tabId: number, policy: DialogPolicy): void {
     this.nextDialogPolicy.set(tabId, policy);
   }
@@ -254,6 +669,7 @@ export class DebuggerHub {
     }
   }
 
+  // ---------- Tab Lifecycle Events ----------
   handleTabCreated(tab: chrome.tabs.Tab): void {
     if (tab.windowId !== undefined && this.groupIdsByWindow.has(tab.windowId)) {
       this.scheduleKeepGroupFirst(tab.windowId);
@@ -284,6 +700,9 @@ export class DebuggerHub {
   }
 
   handleTabActivated(tabId: number, windowId: number): void {
+    if (this.tabsById.has(tabId)) {
+      this.compositorStates.set(tabId, "active");
+    }
     void this.ensureHydrated().then(async () => {
       if (!this.settings.autoCollapseGroup || !chrome.tabGroups?.query) return;
       const activeTab = await chrome.tabs.get(tabId).catch(() => undefined);
@@ -314,7 +733,7 @@ export class DebuggerHub {
       if (ungroupedByUser) {
         rec.grouped = false;
       }
-      void this.persistSessionState();
+      this.schedulePersistSessionState();
       this.scheduleRecountGroups();
     }
   }
@@ -328,13 +747,13 @@ export class DebuggerHub {
       }
     }
     if (changed) {
-      void this.persistSessionState();
+      this.schedulePersistSessionState();
     }
   }
 
   handleBrowserStartup(): void {
     this.groupIdsByWindow.clear();
-    void this.persistSessionState();
+    this.schedulePersistSessionState();
   }
 
   registerOpenedChild(
@@ -360,9 +779,42 @@ export class DebuggerHub {
       if (list.length > 10) list.shift();
       this.openedChildrenByOpener.set(openerTabId, list);
     }
+    const waiters = this.childTabWaiters.get(openerTabId);
+    if (waiters) {
+      for (const cb of waiters) cb();
+    }
     void chrome.tabs.update(childTabId, { autoDiscardable: false }).catch(() => {});
     void this.placeInGroup(childTabId, windowId);
-    void this.persistSessionState();
+    this.schedulePersistSessionState();
+  }
+
+  async waitForChildTab(openerTabId: number, timeoutMs: number): Promise<boolean> {
+    if ((this.openedChildrenByOpener.get(openerTabId)?.length ?? 0) > 0) {
+      return true;
+    }
+    if (timeoutMs <= 0) return false;
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      let set = this.childTabWaiters.get(openerTabId);
+      if (!set) {
+        set = new Set();
+        this.childTabWaiters.set(openerTabId, set);
+      }
+      const onChild = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        set?.delete(onChild);
+        resolve(true);
+      };
+      set.add(onChild);
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        set?.delete(onChild);
+        resolve((this.openedChildrenByOpener.get(openerTabId)?.length ?? 0) > 0);
+      }, timeoutMs);
+    });
   }
 
   getSessionForTab(tabId: number): string {
@@ -376,24 +828,27 @@ export class DebuggerHub {
   async drainOpenedChildren(openerTabId: number): Promise<OpenedChildTab[]> {
     const ids = this.openedChildrenByOpener.get(openerTabId) ?? [];
     this.openedChildrenByOpener.delete(openerTabId);
-    const out: OpenedChildTab[] = [];
-    for (const id of ids) {
-      try {
-        const info = await chrome.tabs.get(id);
-        const rec = this.tabsById.get(id);
-        out.push({
-          tabId: id,
-          url: info.url || info.pendingUrl || "",
-          title: info.title || "",
-          session: rec?.session || "default",
-        });
-      } catch {
-        // Tab closed immediately
-      }
-    }
-    return out;
+    if (ids.length === 0) return [];
+    const results = await Promise.all(
+      ids.map(async (id): Promise<OpenedChildTab | null> => {
+        try {
+          const info = await chrome.tabs.get(id);
+          const rec = this.tabsById.get(id);
+          return {
+            tabId: id,
+            url: info.url || info.pendingUrl || "",
+            title: info.title || "",
+            session: rec?.session || "default",
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return results.filter((x): x is OpenedChildTab => x !== null);
   }
 
+  // ---------- Tab & Session Creation (Coalesced) ----------
   async ensureSessionTab(session: string, initialUrl?: string): Promise<number> {
     await this.ensureHydrated();
     const existingId = this.sessionTabId.get(session);
@@ -410,8 +865,26 @@ export class DebuggerHub {
       }
     }
 
+    const inFlight = this.sessionCreateLocks.get(session);
+    if (inFlight) return inFlight;
+
+    const promise = this.createTabForSession(session, initialUrl || "about:blank").finally(() => {
+      if (this.sessionCreateLocks.get(session) === promise) {
+        this.sessionCreateLocks.delete(session);
+      }
+    });
+    this.sessionCreateLocks.set(session, promise);
+    return promise;
+  }
+
+  async openNewTab(session: string, url: string): Promise<number> {
+    await this.ensureHydrated();
+    return this.createTabForSession(session, url);
+  }
+
+  private async createTabForSession(session: string, initialUrl: string): Promise<number> {
     const created = await chrome.tabs.create({
-      url: initialUrl || "about:blank",
+      url: initialUrl,
       active: false,
     });
     if (created.id === undefined) {
@@ -430,9 +903,8 @@ export class DebuggerHub {
     this.sessionTabId.set(session, tabId);
 
     void chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
-    await this.attach(tabId);
-    await this.placeInGroup(tabId, created.windowId);
-    void this.persistSessionState();
+    await Promise.all([this.attach(tabId), this.placeInGroup(tabId, created.windowId)]);
+    this.schedulePersistSessionState();
     return tabId;
   }
 
@@ -441,6 +913,9 @@ export class DebuggerHub {
     const info = await chrome.tabs.get(tabId);
     if (info.url && !isUrlAllowed(info.url)) {
       throw new Error(`Refusing to attach to internal browser page: ${info.url}`);
+    }
+    if (info.url && isRestrictedWebStoreUrl(info.url)) {
+      throw new Error(`Chrome forbids debugger attachment on extension store page: ${info.url}`);
     }
     const existing = this.tabsById.get(tabId);
     if (existing && this.sessionTabId.get(existing.session) === tabId) {
@@ -462,7 +937,7 @@ export class DebuggerHub {
     });
     this.sessionTabId.set(session, tabId);
     await this.attach(tabId);
-    void this.persistSessionState();
+    this.schedulePersistSessionState();
     return {
       tabId,
       session,
@@ -477,29 +952,37 @@ export class DebuggerHub {
   async attach(tabId: number): Promise<void> {
     const rec = this.tabsById.get(tabId);
     if (rec?.attached) return;
-    try {
-      await chrome.debugger.attach({ tabId }, "1.3");
-      if (rec) rec.attached = true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes("already attached")) {
+
+    const existingLock = this.attachLocks.get(tabId);
+    if (existingLock) return existingLock;
+
+    const task = (async () => {
+      try {
+        await chrome.debugger.attach({ tabId }, "1.3");
         if (rec) rec.attached = true;
-      } else {
-        throw new Error(`Failed to attach debugger to tab ${tabId}: ${msg}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes("already attached")) {
+          if (rec) rec.attached = true;
+        } else {
+          throw new Error(`Failed to attach debugger to tab ${tabId}: ${msg}`);
+        }
       }
-    }
-    try {
-      await chrome.debugger.sendCommand({ tabId }, "Page.enable");
-    } catch {
-      // Non-fatal if Page domain already enabled or transitioning
-    }
-    try {
-      await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
-        enabled: true,
-      });
-    } catch {
-      // Optional on unsupported targets
-    }
+      // Enable Page + focus emulation in parallel (halves attach latency!)
+      await Promise.all([
+        chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {}),
+        chrome.debugger
+          .sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true })
+          .catch(() => {}),
+      ]);
+    })().finally(() => {
+      if (this.attachLocks.get(tabId) === task) {
+        this.attachLocks.delete(tabId);
+      }
+    });
+
+    this.attachLocks.set(tabId, task);
+    return task;
   }
 
   async detachAndMaybeClose(tabId: number, forceClose = false): Promise<void> {
@@ -530,9 +1013,7 @@ export class DebuggerHub {
     for (const rec of this.tabsById.values()) {
       if (rec.session === session) toClose.push(rec.tabId);
     }
-    for (const tabId of toClose) {
-      await this.detachAndMaybeClose(tabId, false);
-    }
+    await Promise.all(toClose.map((tabId) => this.detachAndMaybeClose(tabId, false)));
     return toClose.length;
   }
 
@@ -553,32 +1034,37 @@ export class DebuggerHub {
 
   async listManagedTabs(filterSession?: string): Promise<ManagedTabInfo[]> {
     await this.ensureHydrated();
-    const out: ManagedTabInfo[] = [];
-    for (const rec of this.tabsById.values()) {
-      if (filterSession && rec.session !== filterSession) continue;
-      try {
-        const info = await chrome.tabs.get(rec.tabId);
-        out.push({
-          tabId: rec.tabId,
-          session: rec.session,
-          title: info.title || "",
-          url: info.url || "",
-          adopted: rec.adopted,
-          handoffActive: rec.handoffActive,
-          lastUsedAt: rec.lastUsedAt,
-        });
-      } catch {
-        this.cleanupTab(rec.tabId);
-      }
-    }
-    return out;
+    const records = Array.from(this.tabsById.values()).filter(
+      (rec) => !filterSession || rec.session === filterSession,
+    );
+    const items = await Promise.all(
+      records.map(async (rec): Promise<ManagedTabInfo | null> => {
+        try {
+          const info = await chrome.tabs.get(rec.tabId);
+          return {
+            tabId: rec.tabId,
+            session: rec.session,
+            title: info.title || "",
+            url: info.url || "",
+            adopted: rec.adopted,
+            handoffActive: rec.handoffActive,
+            lastUsedAt: rec.lastUsedAt,
+          };
+        } catch {
+          this.cleanupTab(rec.tabId);
+          return null;
+        }
+      }),
+    );
+    return items.filter((x): x is ManagedTabInfo => x !== null);
   }
 
   handleDetached(tabId: number): void {
     const rec = this.tabsById.get(tabId);
     if (rec) rec.attached = false;
     this.isolatedContexts.delete(tabId);
-    this.warmedTabs.delete(tabId);
+    this.runtimeInstalledCtx.delete(tabId);
+    this.compositorStates.delete(tabId);
   }
 
   handleTabRemoved(tabId: number): void {
@@ -588,19 +1074,34 @@ export class DebuggerHub {
 
   private cleanupTab(tabId: number): void {
     this.isolatedContexts.delete(tabId);
-    this.warmedTabs.delete(tabId);
+    this.runtimeInstalledCtx.delete(tabId);
+    this.compositorStates.delete(tabId);
+    this.navTrackers.delete(tabId);
     this.nextDialogPolicy.delete(tabId);
     this.lastDialogByTab.delete(tabId);
     this.openedChildrenByOpener.delete(tabId);
+    this.childTabWaiters.delete(tabId);
     const rec = this.tabsById.get(tabId);
     if (!rec) return;
     this.tabsById.delete(tabId);
     if (this.sessionTabId.get(rec.session) === tabId) {
-      this.sessionTabId.delete(rec.session);
+      // Point session to another surviving tab in the same session if one exists
+      let replacement: number | undefined;
+      for (const candidate of this.tabsById.values()) {
+        if (candidate.session === rec.session) {
+          replacement = candidate.tabId;
+        }
+      }
+      if (replacement !== undefined) {
+        this.sessionTabId.set(rec.session, replacement);
+      } else {
+        this.sessionTabId.delete(rec.session);
+      }
     }
-    void this.persistSessionState();
+    this.schedulePersistSessionState();
   }
 
+  // ---------- Tab Group Styling & Auto-Collapse ----------
   async countPondGroups(): Promise<number> {
     if (typeof chrome === "undefined" || !chrome.tabGroups?.query) return 0;
     try {
@@ -715,7 +1216,7 @@ export class DebuggerHub {
         await chrome.tabGroups.move(groupId, { index: pinned });
       }
     } catch {
-      // Non-fatal if window or group disappeared concurrently
+      // Non-fatal
     }
   }
 
@@ -742,7 +1243,11 @@ export class DebuggerHub {
   }
 
   private async collapseGroupUnlessActive(groupId: number): Promise<void> {
-    if (!this.settings.autoCollapseGroup || typeof chrome === "undefined" || !chrome.tabGroups?.get) {
+    if (
+      !this.settings.autoCollapseGroup ||
+      typeof chrome === "undefined" ||
+      !chrome.tabGroups?.get
+    ) {
       return;
     }
     try {
@@ -792,7 +1297,6 @@ export class DebuggerHub {
         }
       }
 
-      // Reuse any existing Pond tab group already present in this window
       if (groupId === undefined) {
         const existing = await this.findPondGroupsInWindow(windowId);
         if (existing.length > 0) {
@@ -814,57 +1318,56 @@ export class DebuggerHub {
       const rec = this.tabsById.get(tabId);
       if (rec) rec.grouped = true;
 
-      await this.keepGroupFirst(windowId, groupId);
-      await this.syncGroupAppearance(groupId, true);
+      await Promise.all([
+        this.keepGroupFirst(windowId, groupId),
+        this.syncGroupAppearance(groupId, true),
+      ]);
       await this.collapseGroupUnlessActive(groupId);
-      void this.persistSessionState();
+      this.schedulePersistSessionState();
     } catch {
-      // Non-fatal if window is closing or incognito mismatch
+      // Non-fatal
     }
   }
 
-  async ensureCompositorWarmed(tabId: number): Promise<boolean> {
-    if (this.warmedTabs.has(tabId)) return true;
-    try {
-      await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-    } catch {
-      // optional on older targets
-    }
-    const warmed = await Promise.race<boolean>([
-      this.sendCdp(tabId, "Page.captureScreenshot", {
-        format: "png",
-        clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
-        optimizeForSpeed: true,
-      })
-        .then(() => true)
-        .catch(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 600)),
-    ]);
-    if (warmed) {
-      this.warmedTabs.add(tabId);
-    }
-    return warmed;
-  }
-
+  // ---------- CDP Dispatch with Timeout Guard ----------
   async sendCdp<T = Record<string, unknown>>(
     tabId: number,
     method: string,
     params?: Record<string, unknown>,
+    cdpTimeoutMs = 30_000,
   ): Promise<T> {
     await this.attach(tabId);
     this.touchTab(tabId);
+
+    const runWithTimeout = async (): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          chrome.debugger.sendCommand({ tabId }, method, params),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`CDP '${method}' timed out after ${cdpTimeoutMs}ms`)),
+              cdpTimeoutMs,
+            );
+          }),
+        ]);
+        return (res ?? {}) as T;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
     try {
-      const res = await chrome.debugger.sendCommand({ tabId }, method, params);
-      return (res ?? {}) as T;
+      return await runWithTimeout();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes("debugger is not attached")) {
         const rec = this.tabsById.get(tabId);
         if (rec) rec.attached = false;
         this.isolatedContexts.delete(tabId);
+        this.runtimeInstalledCtx.delete(tabId);
         await this.attach(tabId);
-        const retry = await chrome.debugger.sendCommand({ tabId }, method, params);
-        return (retry ?? {}) as T;
+        return await runWithTimeout();
       }
       throw err;
     }
@@ -874,55 +1377,239 @@ export class DebuggerHub {
     const cached = this.isolatedContexts.get(tabId);
     if (cached) return cached.contextId;
 
-    const tree = await this.sendCdp<{ frameTree?: { frame?: { id?: string } } }>(
-      tabId,
-      "Page.getFrameTree",
-    );
-    const frameId = tree.frameTree?.frame?.id;
-    if (!frameId) {
-      throw new Error("Unable to determine main frame ID for isolated world");
-    }
-    const world = await this.sendCdp<{ executionContextId: number }>(
-      tabId,
-      "Page.createIsolatedWorld",
-      {
+    const inFlight = this.isolatedContextLocks.get(tabId);
+    if (inFlight) return inFlight;
+
+    const task = (async () => {
+      const tree = await this.sendCdp<{ frameTree?: { frame?: { id?: string } } }>(
+        tabId,
+        "Page.getFrameTree",
+      );
+      const frameId = tree.frameTree?.frame?.id;
+      if (!frameId) {
+        throw new Error("Unable to determine main frame ID for isolated world");
+      }
+      const nav = this.getOrCreateNavTracker(tabId);
+      nav.mainFrameId = frameId;
+
+      const world = await this.sendCdp<{ executionContextId: number }>(
+        tabId,
+        "Page.createIsolatedWorld",
+        {
+          frameId,
+          worldName: "pond_isolated",
+          grantUniveralAccess: false,
+        },
+      );
+      this.isolatedContexts.set(tabId, {
         frameId,
-        worldName: "pond_isolated",
-        grantUniveralAccess: false,
-      },
-    );
-    this.isolatedContexts.set(tabId, {
-      frameId,
-      contextId: world.executionContextId,
+        contextId: world.executionContextId,
+      });
+      return world.executionContextId;
+    })().finally(() => {
+      if (this.isolatedContextLocks.get(tabId) === task) {
+        this.isolatedContextLocks.delete(tabId);
+      }
     });
-    return world.executionContextId;
+
+    this.isolatedContextLocks.set(tabId, task);
+    return task;
   }
 
+  private async ensurePageRuntime(tabId: number): Promise<number> {
+    const contextId = await this.getOrCreateIsolatedContext(tabId);
+    if (this.runtimeInstalledCtx.get(tabId) === contextId) {
+      return contextId;
+    }
+    await this.sendCdp<CdpEvalResponse>(tabId, "Runtime.evaluate", {
+      expression: RUNTIME_INSTALL_EXPR,
+      contextId,
+      returnByValue: true,
+    });
+    this.runtimeInstalledCtx.set(tabId, contextId);
+    return contextId;
+  }
+
+  // Fast compiled-once runtime call (~40 bytes IPC instead of re-sending 12 KB JS every call).
+  async evalRuntime<K extends keyof PondPageRuntime>(
+    tabId: number,
+    method: K,
+    args: unknown[],
+    userGesture = false,
+    timeoutMs = 30_000,
+  ): Promise<
+    PondPageRuntime[K] extends (...a: never[]) => Promise<infer R>
+      ? R
+      : PondPageRuntime[K] extends (...a: never[]) => infer R
+        ? R
+        : unknown
+  > {
+    const callExpr = `window.__pondRt.${String(method)}(...${JSON.stringify(args)})`;
+    const runAttempt = async () => {
+      const contextId = await this.ensurePageRuntime(tabId);
+      return this.sendCdp<CdpEvalResponse>(
+        tabId,
+        "Runtime.evaluate",
+        {
+          expression: callExpr,
+          contextId,
+          awaitPromise: true,
+          returnByValue: true,
+          ...(userGesture ? { userGesture: true } : {}),
+        },
+        timeoutMs,
+      );
+    };
+
+    let res: CdpEvalResponse;
+    try {
+      res = await runAttempt();
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (
+        msg.includes("cannot find context") ||
+        msg.includes("execution context was destroyed") ||
+        msg.includes("inspected target navigated") ||
+        msg.includes("unique context")
+      ) {
+        this.invalidateIsolatedContext(tabId);
+        res = await runAttempt();
+      } else {
+        throw err;
+      }
+    }
+
+    if (res.exceptionDetails) {
+      const desc =
+        res.exceptionDetails.exception?.description ||
+        (typeof res.exceptionDetails.exception?.value === "string"
+          ? res.exceptionDetails.exception.value
+          : undefined) ||
+        res.exceptionDetails.text ||
+        "Runtime error";
+      if (desc.includes("__pondRt") && desc.toLowerCase().includes("undefined")) {
+        this.runtimeInstalledCtx.delete(tabId);
+        res = await runAttempt();
+        if (!res.exceptionDetails) {
+          return res.result?.value as never;
+        }
+      }
+      throw new Error(desc);
+    }
+
+    return res.result?.value as never;
+  }
+
+  async evalRuntimeRemoteObject(
+    tabId: number,
+    method: keyof PondPageRuntime,
+    args: unknown[],
+  ): Promise<{ objectId?: string }> {
+    const contextId = await this.ensurePageRuntime(tabId);
+    const res = await this.sendCdp<CdpEvalResponse>(tabId, "Runtime.evaluate", {
+      expression: `window.__pondRt.${String(method)}(...${JSON.stringify(args)})`,
+      contextId,
+      returnByValue: false,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || "Failed to locate DOM element");
+    }
+    return (res.result ?? {}) as { objectId?: string };
+  }
+
+  // ---------- Screenshot (Skip 5.5s Dead Timeout When Compositor Known Suspended!) ----------
   async captureTabScreenshot(
     tabId: number,
     fullPage: boolean,
     allowFocus = false,
-  ): Promise<string> {
-    const take = () =>
-      this.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", {
-        format: "png",
-        fromSurface: true,
-        captureBeyondViewport: fullPage,
-      });
+    format: "png" | "jpeg" | "webp" = "png",
+    quality?: number,
+  ): Promise<{ base64: string; mimeType: string }> {
+    const mimeType =
+      format === "jpeg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
+    const cdpParams: Record<string, unknown> = {
+      format,
+      fromSurface: true,
+      captureBeyondViewport: fullPage,
+    };
+    if (format !== "png") {
+      cdpParams.quality = Math.max(1, Math.min(100, quality ?? 82));
+    }
+
+    const take = () => this.sendCdp<{ data: string }>(tabId, "Page.captureScreenshot", cdpParams, 8_000);
+
+    const fastFocusSwitch = async (): Promise<{ base64: string; mimeType: string }> => {
+      const targetInfo = await chrome.tabs.get(tabId);
+      if (targetInfo.windowId !== undefined && chrome.windows?.get) {
+        const win = await chrome.windows.get(targetInfo.windowId).catch(() => undefined);
+        if (win?.state === "minimized") {
+          throw new Error(
+            "Chrome window is minimized; restore the browser window before capturing a screenshot.",
+          );
+        }
+      }
+      const prevTabs =
+        targetInfo.windowId !== undefined
+          ? await chrome.tabs.query({ active: true, windowId: targetInfo.windowId })
+          : [];
+      const prevActiveId = prevTabs[0]?.id;
+      let groupIdToCollapse: number | undefined;
+      if (targetInfo.groupId !== undefined && targetInfo.groupId >= 0 && chrome.tabGroups) {
+        try {
+          const grp = await chrome.tabGroups.get(targetInfo.groupId);
+          if (grp.collapsed) groupIdToCollapse = grp.id;
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        if (groupIdToCollapse !== undefined) {
+          await chrome.tabGroups.update(groupIdToCollapse, { collapsed: false }).catch(() => {});
+        }
+        await chrome.tabs.update(tabId, { active: true });
+        await new Promise((r) => setTimeout(r, 120));
+        const shot = await Promise.race<{ data: string } | null>([
+          take().catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+        ]);
+        if (shot?.data) {
+          this.markCompositorActive(tabId);
+          return { base64: shot.data, mimeType };
+        }
+        throw new Error("Timed out capturing screenshot (browser window may be minimized or occluded)");
+      } finally {
+        if (prevActiveId !== undefined && prevActiveId !== tabId) {
+          await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
+        }
+        if (groupIdToCollapse !== undefined) {
+          await chrome.tabGroups.update(groupIdToCollapse, { collapsed: true }).catch(() => {});
+        }
+      }
+    };
+
+    // Fast path: if compositor is already known suspended AND allowFocus=true, skip 5.5s futile wait!
+    if (allowFocus && this.compositorStates.get(tabId) === "suspended") {
+      return fastFocusSwitch();
+    }
 
     const direct = await Promise.race<string | null>([
       take()
         .then((r) => r.data)
         .catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), allowFocus ? 1200 : 2500)),
     ]);
     if (direct) {
-      this.warmedTabs.add(tabId);
-      return direct;
+      this.markCompositorActive(tabId);
+      return { base64: direct, mimeType };
     }
 
-    // Never steal OS window focus by default (no Page.bringToFront).
-    // First attempt a silent in-tab repaint nudge in case the background renderer only paused.
+    if (allowFocus) {
+      this.markCompositorSuspended(tabId);
+      return fastFocusSwitch();
+    }
+
+    // Silent repaint nudge for background tab without stealing focus
     await this.sendCdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(
       () => {},
     );
@@ -936,76 +1623,31 @@ export class DebuggerHub {
       take()
         .then((r) => r.data)
         .catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
     ]);
     if (silentRetry) {
-      this.warmedTabs.add(tabId);
-      return silentRetry;
+      this.markCompositorActive(tabId);
+      return { base64: silentRetry, mimeType };
     }
 
-    if (!allowFocus) {
-      throw new Error(
-        "Background tab compositor is suspended; pass allow_focus=true (or uncollapse the tab) to capture a screenshot without stealing OS focus by default.",
-      );
-    }
-
-    // Explicit opt-in only: briefly switch the active tab inside its own window
-    // without calling Page.bringToFront (never raises Chrome over other desktop apps).
-    const targetInfo = await chrome.tabs.get(tabId);
-    const prevTabs =
-      targetInfo.windowId !== undefined
-        ? await chrome.tabs.query({ active: true, windowId: targetInfo.windowId })
-        : [];
-    const prevActiveId = prevTabs[0]?.id;
-    let groupIdToCollapse: number | undefined;
-    if (targetInfo.groupId !== undefined && targetInfo.groupId >= 0 && chrome.tabGroups) {
-      try {
-        const grp = await chrome.tabGroups.get(targetInfo.groupId);
-        if (grp.collapsed) groupIdToCollapse = grp.id;
-      } catch {
-        // ignore
-      }
-    }
-
-    try {
-      if (groupIdToCollapse !== undefined) {
-        await chrome.tabGroups
-          .update(groupIdToCollapse, { collapsed: false })
-          .catch(() => {});
-      }
-      await chrome.tabs.update(tabId, { active: true });
-      await new Promise((r) => setTimeout(r, 150));
-      const shot = await Promise.race<{ data: string } | null>([
-        take().catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-      ]);
-      if (shot?.data) {
-        this.warmedTabs.add(tabId);
-        return shot.data;
-      }
-      throw new Error("Timed out capturing screenshot (browser window may be minimized)");
-    } finally {
-      if (prevActiveId !== undefined && prevActiveId !== tabId) {
-        await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
-      }
-      if (groupIdToCollapse !== undefined) {
-        await chrome.tabGroups
-          .update(groupIdToCollapse, { collapsed: true })
-          .catch(() => {});
-      }
-    }
+    this.markCompositorSuspended(tabId);
+    throw new Error(
+      "Background tab compositor is suspended; pass allow_focus=true (or uncollapse the tab) to capture a screenshot without stealing OS focus by default.",
+    );
   }
 
+  // ---------- General JS Eval (With Safe Serialization Fallback) ----------
   async evalExpr<T = unknown>(
     tabId: number,
     expression: string,
     world: "ISOLATED" | "MAIN" = "ISOLATED",
     returnByValue = true,
     userGesture = false,
+    timeoutMs = 30_000,
   ): Promise<T> {
-    const runOnce = async (): Promise<CdpEvalResponse> => {
+    const runOnce = async (exprToRun: string): Promise<CdpEvalResponse> => {
       const params: Record<string, unknown> = {
-        expression,
+        expression: exprToRun,
         awaitPromise: true,
         returnByValue,
         ...(userGesture ? { userGesture: true } : {}),
@@ -1013,22 +1655,50 @@ export class DebuggerHub {
       if (world === "ISOLATED") {
         params.contextId = await this.getOrCreateIsolatedContext(tabId);
       }
-      return this.sendCdp<CdpEvalResponse>(tabId, "Runtime.evaluate", params);
+      return this.sendCdp<CdpEvalResponse>(tabId, "Runtime.evaluate", params, timeoutMs);
     };
 
     let res: CdpEvalResponse;
     try {
-      res = await runOnce();
+      res = await runOnce(expression);
     } catch (err) {
       const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
       if (
         world === "ISOLATED" &&
         (msg.includes("cannot find context") ||
           msg.includes("execution context was destroyed") ||
+          msg.includes("inspected target navigated") ||
           msg.includes("unique context"))
       ) {
-        this.isolatedContexts.delete(tabId);
-        res = await runOnce();
+        this.invalidateIsolatedContext(tabId);
+        res = await runOnce(expression);
+      } else if (
+        returnByValue &&
+        (msg.includes("object reference chain is too long") ||
+          msg.includes("object couldn't be returned by value") ||
+          msg.includes("could not be cloned"))
+      ) {
+        // Safely serialize circular/DOM/BigInt/Map/Set return values instead of failing
+        const safeExpr = `(async () => {
+          const __v = await (${expression});
+          const __seen = new WeakSet();
+          try {
+            return JSON.parse(JSON.stringify(__v, (_k, val) => {
+              if (typeof val === "bigint") return val.toString();
+              if (val instanceof Map) return Object.fromEntries(val);
+              if (val instanceof Set) return Array.from(val);
+              if (val && typeof val === "object") {
+                if (val.nodeType === 1) return "<" + String(val.tagName).toLowerCase() + (val.id ? "#" + val.id : "") + ">";
+                if (__seen.has(val)) return "[Circular]";
+                __seen.add(val);
+              }
+              return val;
+            }));
+          } catch {
+            return String(__v);
+          }
+        })()`;
+        res = await runOnce(safeExpr);
       } else {
         throw err;
       }
@@ -1057,8 +1727,9 @@ export class DebuggerHub {
     args: A,
     world: "ISOLATED" | "MAIN" = "ISOLATED",
     userGesture = false,
+    timeoutMs = 30_000,
   ): Promise<T> {
     const expression = `(${func.toString()})(...${JSON.stringify(args)})`;
-    return this.evalExpr<T>(tabId, expression, world, true, userGesture);
+    return this.evalExpr<T>(tabId, expression, world, true, userGesture, timeoutMs);
   }
 }

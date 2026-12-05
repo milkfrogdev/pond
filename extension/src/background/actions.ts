@@ -1,16 +1,10 @@
-import { DebuggerHub, isUrlAllowed } from "./debugger";
-import { collectSnapshotInPage } from "./snapshot";
-
-interface BoxResult {
-  found: boolean;
-  disabled?: boolean;
-  obscured?: boolean;
-  reason?: string;
-  x?: number;
-  y?: number;
-  tag?: string;
-  blankHref?: string;
-}
+import {
+  DebuggerHub,
+  isRestrictedWebStoreUrl,
+  isUrlAllowed,
+  type WaitUntilMode,
+} from "./debugger";
+import type { ResolvedTargetBox } from "./page-runtime";
 
 const KEY_MAP: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
   Escape: { key: "Escape", code: "Escape", keyCode: 27 },
@@ -89,536 +83,22 @@ function parseKeyCombo(combo: string): {
   };
 }
 
-// Self-contained async function executed in ISOLATED world via CDP Runtime.evaluate.
-// Supports open Shadow DOM, same-origin nested iframes, stability check, and occlusion guard.
-async function resolveStableTargetInPage(
-  target: string,
-  requireEnabled: boolean,
-  shouldScroll: boolean,
-  requireStability: boolean,
-  checkOcclusion: boolean,
-  timeoutMs: number,
-): Promise<BoxResult> {
-  const g = window as unknown as {
-    __pondRefs?: Map<string, Element>;
-    __pondRefUrl?: string;
-  };
-
-  const getFrameChainOffset = (el: Element): { dx: number; dy: number; topFrame: Element | null } => {
-    let dx = 0;
-    let dy = 0;
-    let topFrame: Element | null = null;
-    let curWin: Window | null = el.ownerDocument?.defaultView ?? null;
-    let hops = 0;
-    while (curWin && curWin !== window && hops < 8) {
-      hops += 1;
-      try {
-        const frameEl = curWin.frameElement as HTMLElement | null;
-        if (!frameEl) break;
-        topFrame = frameEl;
-        const fr = frameEl.getBoundingClientRect();
-        const fs = (frameEl.ownerDocument?.defaultView || window).getComputedStyle(frameEl);
-        dx += fr.left + (parseFloat(fs.borderLeftWidth) || 0);
-        dy += fr.top + (parseFloat(fs.borderTopWidth) || 0);
-        curWin = frameEl.ownerDocument?.defaultView ?? null;
-      } catch {
-        break;
-      }
-    }
-    return { dx, dy, topFrame };
-  };
-
-  const getViewportBox = (el: Element) => {
-    const r = el.getBoundingClientRect();
-    const { dx, dy, topFrame } = getFrameChainOffset(el);
-    return {
-      left: r.left + dx,
-      top: r.top + dy,
-      right: r.right + dx,
-      bottom: r.bottom + dy,
-      width: r.width,
-      height: r.height,
-      localCx: r.left + r.width / 2,
-      localCy: r.top + r.height / 2,
-      cx: r.left + dx + r.width / 2,
-      cy: r.top + dy + r.height / 2,
-      topFrame,
-    };
-  };
-
-  const queryDeep = (sel: string): Element[] => {
-    const out: Element[] = [];
-    const seen = new Set<Element>();
-    const visited = new Set<Node>();
-    const visit = (root: Document | ShadowRoot, depth: number): void => {
-      if (depth > 8 || visited.has(root)) return;
-      visited.add(root);
-      try {
-        for (const el of root.querySelectorAll(sel)) {
-          if (!seen.has(el)) {
-            seen.add(el);
-            out.push(el);
-          }
-        }
-      } catch {
-        // invalid CSS selector
-      }
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
-        if (el.tagName === "IFRAME") {
-          try {
-            const doc = (el as HTMLIFrameElement).contentDocument;
-            if (doc) visit(doc, depth + 1);
-          } catch {
-            // cross-origin iframe
-          }
-        }
-      }
-    };
-    visit(document, 0);
-    return out;
-  };
-
-  const splitSelectors = (sel: string): string[] => {
-    const out: string[] = [];
-    let cur = "";
-    let depth = 0;
-    let quote: string | null = null;
-    for (let i = 0; i < sel.length; i += 1) {
-      const ch = sel[i];
-      if (quote) {
-        cur += ch;
-        if (ch === "\\" && i + 1 < sel.length) {
-          cur += sel[++i];
-        } else if (ch === quote) {
-          quote = null;
-        }
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        cur += ch;
-      } else if (ch === "(" || ch === "[") {
-        depth += 1;
-        cur += ch;
-      } else if (ch === ")" || ch === "]") {
-        depth = Math.max(0, depth - 1);
-        cur += ch;
-      } else if (ch === "," && depth === 0) {
-        if (cur.trim()) out.push(cur.trim());
-        cur = "";
-      } else {
-        cur += ch;
-      }
-    }
-    if (cur.trim()) out.push(cur.trim());
-    return out;
-  };
-
-  const matchVisible = (el: Element | null): Element | null => {
-    if (!el || !el.isConnected) return null;
-    const win = el.ownerDocument?.defaultView || window;
-    const style = win.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") {
-      return null;
-    }
-    const tag = el.tagName.toLowerCase();
-    const inputType = tag === "input" ? (el.getAttribute("type") || "").toLowerCase() : "";
-    const allowZeroOpacity =
-      tag === "input" &&
-      (inputType === "checkbox" || inputType === "radio" || inputType === "file") &&
-      style.pointerEvents !== "none";
-    if (!allowZeroOpacity && Number(style.opacity || "1") <= 0.05) {
-      return null;
-    }
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 ? el : null;
-  };
-
-  const describeElement = (el: Element): string => {
-    const tag = el.tagName.toLowerCase();
-    const id = el.id ? `#${el.id}` : "";
-    const cls =
-      typeof el.className === "string" && el.className.trim()
-        ? `.${el.className.trim().split(/\s+/).slice(0, 2).join(".")}`
-        : "";
-    return `${tag}${id}${cls}`;
-  };
-
-  const checkHitOccluded = (el: Element): string | null => {
-    const box = getViewportBox(el);
-    const rootNode = el.getRootNode() as Document | ShadowRoot;
-    const hitInRoot =
-      typeof rootNode.elementFromPoint === "function"
-        ? rootNode.elementFromPoint(box.localCx, box.localCy)
-        : null;
-
-    const isAllowedLocal = (hit: Element | null): boolean => {
-      if (!hit) return true;
-      if (hit === el || el.contains(hit) || hit.contains(el)) return true;
-      const labels = (el as HTMLInputElement).labels;
-      if (labels) {
-        for (const lbl of Array.from(labels)) {
-          if (lbl === hit || lbl.contains(hit)) return true;
-        }
-      }
-      const root = el.getRootNode() as ShadowRoot;
-      if (root && root.host) {
-        const host = root.host;
-        if (hit === host || hit.contains(host)) return true;
-      }
-      return false;
-    };
-
-    if (!isAllowedLocal(hitInRoot)) {
-      return describeElement(hitInRoot!);
-    }
-
-    if (box.topFrame) {
-      const topHit = document.elementFromPoint(box.cx, box.cy);
-      if (topHit && topHit !== box.topFrame && !box.topFrame.contains(topHit) && !topHit.contains(box.topFrame)) {
-        return describeElement(topHit);
-      }
-    }
-    return null;
-  };
-
-  const findOnce = (): { el: Element | null; reason?: string } => {
-    if (target.startsWith("@e")) {
-      const mapped = g.__pondRefs?.get(target) ?? null;
-      if (!mapped || !mapped.isConnected) {
-        if (g.__pondRefUrl && g.__pondRefUrl !== window.location.href) {
-          return {
-            el: null,
-            reason: `Ref ${target} is stale after navigation; run snapshot again`,
-          };
-        }
-        return {
-          el: null,
-          reason: `Ref ${target} not found or detached; run snapshot again`,
-        };
-      }
-      const vis = matchVisible(mapped);
-      return vis ? { el: vis } : { el: null, reason: `Ref ${target} is not visible` };
-    }
-
-    const parts = splitSelectors(target);
-    for (const part of parts) {
-      const hasTextMatch = part.match(/^(.*):has-text\((["'])(.*?)\2\)$/);
-      if (hasTextMatch) {
-        const baseSel = hasTextMatch[1].trim() || "*";
-        const needle = hasTextMatch[3];
-        for (const cand of queryDeep(baseSel)) {
-          if (!matchVisible(cand)) continue;
-          const txt = ((cand as HTMLElement).innerText || cand.textContent || "").trim();
-          if (txt.includes(needle)) return { el: cand };
-        }
-        continue;
-      }
-      if (part.startsWith("text=")) {
-        const needle = part.slice(5);
-        for (const cand of queryDeep(
-          "button, a, [role='button'], [role='menuitem'], [role='tab'], span, div",
-        )) {
-          if (!matchVisible(cand)) continue;
-          const txt = ((cand as HTMLElement).innerText || cand.textContent || "").trim();
-          if (txt === needle || txt.includes(needle)) return { el: cand };
-        }
-        continue;
-      }
-      for (const cand of queryDeep(part)) {
-        if (matchVisible(cand)) return { el: cand };
-      }
-    }
-    return { el: null, reason: `Element not found or not visible: ${target}` };
-  };
-
-  const scrollIfOffscreen = (el: Element): void => {
-    const box = getViewportBox(el);
-    const vh = window.innerHeight || 900;
-    const vw = window.innerWidth || 1440;
-    const outside = box.bottom <= 4 || box.top >= vh - 4 || box.right <= 4 || box.left >= vw - 4;
-    if (outside) {
-      el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-      if (box.topFrame) {
-        box.topFrame.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-      }
-    }
-  };
-
-  const deadline = Date.now() + Math.max(0, timeoutMs);
-  let lastReason = `Element not found or not visible: ${target}`;
-  let centeredForOcclusion = false;
-
-  while (true) {
-    const { el, reason } = findOnce();
-    if (reason) lastReason = reason;
-
-    if (el) {
-      const disabled = Boolean(
-        (el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true",
-      );
-      if (requireEnabled && disabled) {
-        lastReason = `Element is disabled: ${target}`;
-      } else {
-        if (shouldScroll) scrollIfOffscreen(el);
-
-        let blocker = checkOcclusion ? checkHitOccluded(el) : null;
-        if (blocker && shouldScroll && !centeredForOcclusion) {
-          centeredForOcclusion = true;
-          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-          await new Promise((r) => setTimeout(r, 40));
-          blocker = checkHitOccluded(el);
-        }
-
-        if (blocker) {
-          lastReason = `Element '${target}' is obscured by ${blocker} (pass force=true to override)`;
-        } else {
-          const b1 = getViewportBox(el);
-          const getBlankHref = (node: Element): string | undefined => {
-            const anchor = node.closest("a[href]") as HTMLAnchorElement | null;
-            if (!anchor || !anchor.target) return undefined;
-            if (["_self", "_parent", "_top"].includes(anchor.target.toLowerCase())) return undefined;
-            return /^https?:\/\//i.test(anchor.href || "") ? anchor.href : undefined;
-          };
-          if (!requireStability) {
-            return {
-              found: true,
-              disabled,
-              tag: el.tagName.toLowerCase(),
-              x: b1.cx,
-              y: b1.cy,
-              blankHref: getBlankHref(el),
-            };
-          }
-
-          await new Promise((r) => setTimeout(r, 55));
-          if (matchVisible(el)) {
-            const b2 = getViewportBox(el);
-            if (Math.abs(b2.cx - b1.cx) <= 2 && Math.abs(b2.cy - b1.cy) <= 2) {
-              const blockerAfter = checkOcclusion ? checkHitOccluded(el) : null;
-              if (!blockerAfter) {
-                return {
-                  found: true,
-                  disabled,
-                  tag: el.tagName.toLowerCase(),
-                  x: b2.cx,
-                  y: b2.cy,
-                  blankHref: getBlankHref(el),
-                };
-              }
-              lastReason = `Element '${target}' is obscured by ${blockerAfter} (pass force=true to override)`;
-            }
-          }
-        }
-      }
-    }
-
-    if (Date.now() >= deadline) {
-      return { found: false, obscured: lastReason.includes("obscured"), reason: lastReason };
-    }
-    await new Promise((r) => setTimeout(r, 90));
+function parseWaitUntil(raw: unknown, fallback: WaitUntilMode = "domcontentloaded"): WaitUntilMode {
+  if (raw === "load" || raw === "domcontentloaded" || raw === "networkidle" || raw === "commit") {
+    return raw;
   }
+  return fallback;
 }
 
-function selectTargetContentsInPage(target: string): { focused: boolean; selectedAll: boolean; hasContent: boolean } {
-  const g = window as unknown as { __pondRefs?: Map<string, Element> };
-  const findDeep = (sel: string): Element | null => {
-    const visited = new Set<Node>();
-    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
-      if (depth > 8 || visited.has(root)) return null;
-      visited.add(root);
-      try {
-        const hit = root.querySelector(sel);
-        if (hit) return hit;
-      } catch {
-        // ignore invalid selector
-      }
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          const n = visit(el.shadowRoot, depth + 1);
-          if (n) return n;
-        }
-        if (el.tagName === "IFRAME") {
-          try {
-            const doc = (el as HTMLIFrameElement).contentDocument;
-            if (doc) {
-              const n = visit(doc, depth + 1);
-              if (n) return n;
-            }
-          } catch {
-            // cross-origin
-          }
-        }
-      }
-      return null;
-    };
-    return visit(document, 0);
-  };
-
-  const el = target.startsWith("@e") ? (g.__pondRefs?.get(target) ?? null) : findDeep(target);
-  if (!el || el.nodeType !== 1) {
-    return { focused: false, selectedAll: false, hasContent: false };
+function assertNavigableUrl(url: string): void {
+  if (!url || !isUrlAllowed(url)) {
+    throw new Error(`Invalid or blocked URL: ${url}`);
   }
-  const htmlEl = el as HTMLElement;
-  if (typeof htmlEl.focus === "function") htmlEl.focus();
-  const tag = el.tagName.toLowerCase();
-  if (tag === "input" || tag === "textarea") {
-    const inp = el as HTMLInputElement;
-    const len = (inp.value || "").length;
-    try {
-      inp.select();
-      return { focused: true, selectedAll: true, hasContent: len > 0 };
-    } catch {
-      return { focused: true, selectedAll: false, hasContent: len > 0 };
-    }
-  }
-  if (htmlEl.isContentEditable) {
-    const win = el.ownerDocument?.defaultView || window;
-    const sel = win.getSelection();
-    const range = (el.ownerDocument || document).createRange();
-    range.selectNodeContents(el);
-    sel?.removeAllRanges();
-    sel?.addRange(range);
-    return { focused: true, selectedAll: true, hasContent: (el.textContent || "").length > 0 };
-  }
-  return { focused: true, selectedAll: false, hasContent: false };
-}
-
-function selectOptionInPage(
-  target: string,
-  desired: string,
-): { ok: boolean; value?: string; label?: string; reason?: string } {
-  const g = window as unknown as { __pondRefs?: Map<string, Element> };
-  const queryDeep = (sel: string): Element | null => {
-    const visited = new Set<Node>();
-    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
-      if (depth > 8 || visited.has(root)) return null;
-      visited.add(root);
-      try {
-        const hit = root.querySelector(sel);
-        if (hit) return hit;
-      } catch {
-        // ignore invalid selector
-      }
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          const nested = visit(el.shadowRoot, depth + 1);
-          if (nested) return nested;
-        }
-        if (el.tagName === "IFRAME") {
-          try {
-            const doc = (el as HTMLIFrameElement).contentDocument;
-            if (doc) {
-              const nested = visit(doc, depth + 1);
-              if (nested) return nested;
-            }
-          } catch {
-            // cross-origin
-          }
-        }
-      }
-      return null;
-    };
-    return visit(document, 0);
-  };
-
-  const el = target.startsWith("@e") ? (g.__pondRefs?.get(target) ?? null) : queryDeep(target);
-  if (!el || el.tagName.toLowerCase() !== "select") {
-    return { ok: false, reason: `Select element not found: ${target}` };
-  }
-  const selEl = el as HTMLSelectElement;
-  const opts = Array.from(selEl.options);
-  const match =
-    opts.find((o) => o.value === desired) ||
-    opts.find((o) => (o.textContent || "").trim() === desired) ||
-    opts.find((o) => (o.textContent || "").trim().toLowerCase().includes(desired.toLowerCase()));
-  if (!match) {
-    return {
-      ok: false,
-      reason: `Option '${desired}' not found in select (${opts.map((o) => o.value || o.textContent?.trim()).slice(0, 8).join(", ")})`,
-    };
-  }
-  selEl.value = match.value;
-  selEl.dispatchEvent(new Event("input", { bubbles: true }));
-  selEl.dispatchEvent(new Event("change", { bubbles: true }));
-  return {
-    ok: true,
-    value: selEl.value,
-    label: (match.textContent || "").trim(),
-  };
-}
-
-function extractPageTextInPage(
-  scope: string,
-  maxChars: number,
-): { url: string; title: string; text: string; length: number; truncated: boolean } {
-  const queryDeep = (sel: string): Element | null => {
-    const visited = new Set<Node>();
-    const visit = (root: Document | ShadowRoot, depth: number): Element | null => {
-      if (depth > 8 || visited.has(root)) return null;
-      visited.add(root);
-      try {
-        const hit = root.querySelector(sel);
-        if (hit) return hit;
-      } catch {
-        // ignore invalid selector
-      }
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          const nested = visit(el.shadowRoot, depth + 1);
-          if (nested) return nested;
-        }
-        if (el.tagName === "IFRAME") {
-          try {
-            const doc = (el as HTMLIFrameElement).contentDocument;
-            if (doc) {
-              const nested = visit(doc, depth + 1);
-              if (nested) return nested;
-            }
-          } catch {
-            // cross-origin
-          }
-        }
-      }
-      return null;
-    };
-    return visit(document, 0);
-  };
-
-  let container: Element | null = null;
-  if (scope.trim()) {
-    container = queryDeep(scope.trim());
-  }
-  if (!container) {
-    const candidates = Array.from(
-      document.querySelectorAll('article, main, [role="main"]'),
+  if (isRestrictedWebStoreUrl(url)) {
+    throw new Error(
+      `Chrome forbids debugger access to extension store origin (${url}); use public search or a third-party directory instead.`,
     );
-    let best: Element | null = null;
-    let bestLen = 0;
-    for (const cand of candidates) {
-      const len = ((cand as HTMLElement).innerText || "").trim().length;
-      if (len > bestLen) {
-        best = cand;
-        bestLen = len;
-      }
-    }
-    container = bestLen >= 40 ? best : document.body;
   }
-
-  const raw = ((container as HTMLElement | null)?.innerText || container?.textContent || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  const limit = Math.max(200, Math.min(maxChars || 8000, 40_000));
-  const truncated = raw.length > limit;
-  return {
-    url: window.location.href,
-    title: document.title,
-    text: truncated ? raw.slice(0, limit) : raw,
-    length: raw.length,
-    truncated,
-  };
 }
 
 function armBlobCaptureInPage(): boolean {
@@ -685,7 +165,7 @@ async function readCapturedBlobInPage(timeoutMs: number): Promise<{
       };
     }
     if (Date.now() >= deadline) return { ready: false };
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 100));
   }
 }
 
@@ -764,82 +244,27 @@ async function resolveTargetAcrossNav(
   requireStability: boolean,
   checkOcclusion: boolean,
   timeoutMs: number,
-): Promise<BoxResult> {
+  armMode: "click" | "hover" | "fill" | null = null,
+): Promise<ResolvedTargetBox> {
   const deadline = Date.now() + timeoutMs;
-  let lastBox: BoxResult = { found: false };
+  let lastBox: ResolvedTargetBox = { found: false };
   while (Date.now() < deadline) {
     const remaining = Math.max(200, deadline - Date.now());
     try {
-      const box = await hub.evalFn(
+      const box = await hub.evalRuntime(
         tabId,
-        resolveStableTargetInPage,
-        [target, requireEnabled, shouldScroll, requireStability, checkOcclusion, remaining],
-        "ISOLATED",
+        "resolveTarget",
+        [target, requireEnabled, shouldScroll, requireStability, checkOcclusion, remaining, armMode],
+        armMode === "fill",
+        remaining + 5_000,
       );
       lastBox = box;
       return box;
     } catch {
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 120));
     }
   }
   return lastBox;
-}
-
-async function waitForTabReady(
-  hub: DebuggerHub,
-  tabId: number,
-  waitUntil: "load" | "domcontentloaded",
-  timeoutMs = 30_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  await new Promise<void>((resolve) => {
-    let done = false;
-    let pollTimer: ReturnType<typeof setInterval> | undefined;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const finish = () => {
-      if (done) return;
-      done = true;
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      if (pollTimer) clearInterval(pollTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve();
-    };
-
-    const checkNow = async () => {
-      if (done) return;
-      try {
-        const info = await chrome.tabs.get(tabId);
-        if (!info.url || info.url.startsWith("about:blank")) return;
-        if (info.status === "complete") {
-          finish();
-          return;
-        }
-        if (waitUntil === "domcontentloaded") {
-          const ready = await hub.evalExpr<string>(tabId, "document.readyState", "MAIN");
-          if (ready === "interactive" || ready === "complete") {
-            finish();
-          }
-        }
-      } catch {
-        // Ignore transient state during initial transition
-      }
-    };
-
-    const onUpdated = (updatedId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
-      if (updatedId !== tabId) return;
-      if (changeInfo.status === "complete") {
-        void checkNow();
-      }
-    };
-
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    pollTimer = setInterval(() => {
-      void checkNow();
-    }, 200);
-    timeoutTimer = setTimeout(finish, Math.max(500, deadline - Date.now()));
-    void checkNow();
-  });
 }
 
 function isZhLocale(hub: DebuggerHub): boolean {
@@ -853,24 +278,108 @@ function isZhLocale(hub: DebuggerHub): boolean {
   return uiLang.toLowerCase().startsWith("zh");
 }
 
+async function attachCompoundPayload(
+  hub: DebuggerHub,
+  tabId: number,
+  returnMode: string,
+  params: Record<string, unknown>,
+  target: Record<string, unknown>,
+): Promise<void> {
+  const scope = typeof params.scope === "string" ? params.scope : "";
+  if (returnMode === "snapshot") {
+    const maxElements = typeof params.max_elements === "number" ? params.max_elements : 120;
+    const viewportOnly = Boolean(params.viewport_only);
+    target.snapshot = await hub.evalRuntime(tabId, "snapshot", [{ maxElements, viewportOnly, scope }]);
+    return;
+  }
+  const maxChars = typeof params.max_chars === "number" ? params.max_chars : 8000;
+  const format =
+    returnMode === "markdown" || returnMode === "links" ? returnMode : "text";
+  const read = await hub.evalRuntime(tabId, "readPage", [scope, maxChars, format]);
+  if (read && read.ok === false) {
+    throw new Error(read.error || `Failed to read page (scope='${scope}')`);
+  }
+  target.read = read;
+}
+
 export async function dispatchAction(
   hub: DebuggerHub,
   method: string,
   params: Record<string, unknown>,
+  batchDepth = 0,
 ): Promise<unknown> {
   await hub.ensureHydrated();
   switch (method) {
     case "tabs_list": {
       const session = typeof params.session === "string" ? params.session : undefined;
-      const pondGroupCount = await hub.countPondGroups();
-      return { tabs: await hub.listManagedTabs(session), pondGroupCount };
+      const [pondGroupCount, tabs] = await Promise.all([
+        hub.countPondGroups(),
+        hub.listManagedTabs(session),
+      ]);
+      return { tabs, pondGroupCount };
     }
     case "tabs_open": {
-      const session = typeof params.session === "string" && params.session ? params.session : "default";
-      const url = typeof params.url === "string" ? params.url : "about:blank";
-      if (!isUrlAllowed(url)) throw new Error(`Blocked URL scheme: ${url}`);
-      const tabId = await hub.ensureSessionTab(session, url);
-      return { tabId, session, url };
+      const session =
+        typeof params.session === "string" && params.session ? params.session : "default";
+      const url = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
+      assertNavigableUrl(url);
+      const wantNewTab = params.new_tab !== false;
+      const waitRaw = params.wait_until;
+      const skipWait = waitRaw === "none" || url === "about:blank";
+      const waitUntil = parseWaitUntil(waitRaw, "domcontentloaded");
+      const waitFor = typeof params.wait_for === "string" ? params.wait_for.trim() : "";
+      const waitSettleMs = typeof params.wait_settle_ms === "number" ? params.wait_settle_ms : 0;
+      const returnMode = typeof params.return === "string" ? params.return.trim().toLowerCase() : "";
+      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 30_000;
+
+      const existingId = hub.getTabIdForSession(session);
+      let tabId: number;
+      let isNewTab = false;
+      let prevEpoch = 0;
+      let prevUrl = "";
+
+      if (existingId !== undefined && !wantNewTab) {
+        tabId = await resolveTabId(hub, { tab_id: existingId, session }, false);
+        const before = await chrome.tabs.get(tabId).catch(() => null);
+        prevUrl = before?.url || "";
+        prevEpoch = hub.getNavEpoch(tabId);
+        hub.invalidateTabFrameState(tabId);
+        await hub.sendCdp(tabId, "Page.navigate", { url }, Math.min(timeoutMs, 25_000));
+      } else {
+        isNewTab = true;
+        tabId = await hub.openNewTab(session, url);
+      }
+
+      if (!skipWait) {
+        await hub.waitForNavigation(tabId, waitUntil, prevEpoch, prevUrl, isNewTab, timeoutMs);
+      }
+      if (waitFor) {
+        const waitRes = await hub.evalRuntime(
+          tabId,
+          "waitInPage",
+          [{ target: waitFor, state: "visible", timeoutMs: Math.min(timeoutMs, 15_000) }],
+          false,
+          Math.min(timeoutMs, 15_000) + 3_000,
+        );
+        if (!waitRes?.ok) {
+          throw new Error(waitRes?.reason || `Opened ${url}, but wait_for '${waitFor}' timed out`);
+        }
+      }
+      if (waitSettleMs > 0) {
+        await hub.evalRuntime(tabId, "waitForDomSettle", [waitSettleMs, Math.min(timeoutMs, 8_000), 40]);
+      }
+
+      const info = await chrome.tabs.get(tabId).catch(() => null);
+      const base: Record<string, unknown> = {
+        tabId,
+        session,
+        url: info?.url || info?.pendingUrl || url,
+        title: info?.title || "",
+      };
+      if (returnMode && returnMode !== "none") {
+        await attachCompoundPayload(hub, tabId, returnMode, params, base);
+      }
+      return base;
     }
     case "tabs_close": {
       const tabId = Number(params.tab_id);
@@ -879,34 +388,74 @@ export async function dispatchAction(
     }
     case "tabs_adopt": {
       const tabId = Number(params.tab_id);
-      const session = typeof params.session === "string" && params.session ? params.session : "default";
+      const session =
+        typeof params.session === "string" && params.session ? params.session : "default";
       return await hub.adoptTab(tabId, session);
     }
     case "tabs_group_close": {
-      const session = typeof params.session === "string" && params.session ? params.session : "default";
+      const session =
+        typeof params.session === "string" && params.session ? params.session : "default";
       const count = await hub.closeSessionGroup(session);
       return { closedCount: count };
     }
     case "navigate": {
-      const url = String(params.url || "");
-      if (!url || !isUrlAllowed(url)) {
-        throw new Error(`Invalid or blocked URL: ${url}`);
-      }
-      const waitUntil = params.wait_until === "load" ? "load" : "domcontentloaded";
+      const url = String(params.url || "").trim();
+      assertNavigableUrl(url);
+      const waitUntil = parseWaitUntil(params.wait_until, "domcontentloaded");
+      const waitFor = typeof params.wait_for === "string" ? params.wait_for.trim() : "";
+      const waitSettleMs = typeof params.wait_settle_ms === "number" ? params.wait_settle_ms : 0;
+      const returnMode = typeof params.return === "string" ? params.return.trim().toLowerCase() : "";
+      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 30_000;
       const explicitTab = typeof params.tab_id === "number" ? params.tab_id : undefined;
-      const session = typeof params.session === "string" && params.session ? params.session : "default";
+      const session =
+        typeof params.session === "string" && params.session ? params.session : "default";
       const existingTab = explicitTab ?? hub.getTabIdForSession(session);
-      const tabId =
-        existingTab !== undefined
-          ? await resolveTabId(hub, params, false)
-          : await hub.ensureSessionTab(session, url);
-      hub.invalidateTabFrameState(tabId);
-      if (existingTab !== undefined) {
-        await hub.sendCdp(tabId, "Page.navigate", { url });
+      const isNewTab = existingTab === undefined;
+
+      const tabId = isNewTab
+        ? await hub.ensureSessionTab(session, url)
+        : await resolveTabId(hub, params, false);
+
+      let prevEpoch = 0;
+      let prevUrl = "";
+      if (!isNewTab) {
+        const before = await chrome.tabs.get(tabId).catch(() => null);
+        prevUrl = before?.url || "";
+        prevEpoch = hub.getNavEpoch(tabId);
+        hub.invalidateTabFrameState(tabId);
+        await hub.sendCdp(tabId, "Page.navigate", { url }, Math.min(timeoutMs, 25_000));
+      } else {
+        hub.invalidateTabFrameState(tabId);
       }
-      await waitForTabReady(hub, tabId, waitUntil, 30_000);
+
+      await hub.waitForNavigation(tabId, waitUntil, prevEpoch, prevUrl, isNewTab, timeoutMs);
+
+      if (waitFor) {
+        const waitRes = await hub.evalRuntime(
+          tabId,
+          "waitInPage",
+          [{ target: waitFor, state: "visible", timeoutMs: Math.min(timeoutMs, 15_000) }],
+          false,
+          Math.min(timeoutMs, 15_000) + 3_000,
+        );
+        if (!waitRes?.ok) {
+          throw new Error(waitRes?.reason || `Navigated to ${url}, but wait_for '${waitFor}' timed out`);
+        }
+      }
+      if (waitSettleMs > 0) {
+        await hub.evalRuntime(tabId, "waitForDomSettle", [waitSettleMs, Math.min(timeoutMs, 8_000), 40]);
+      }
+
       const info = await chrome.tabs.get(tabId);
-      return { tabId, url: info.url || url, title: info.title || "" };
+      const base: Record<string, unknown> = {
+        tabId,
+        url: info.url || url,
+        title: info.title || "",
+      };
+      if (returnMode && returnMode !== "none") {
+        await attachCompoundPayload(hub, tabId, returnMode, params, base);
+      }
+      return base;
     }
     case "back":
     case "forward": {
@@ -920,17 +469,35 @@ export async function dispatchAction(
       if (!entry) {
         throw new Error(`No ${method} history entry available`);
       }
+      const before = await chrome.tabs.get(tabId).catch(() => null);
+      const prevEpoch = hub.getNavEpoch(tabId);
       hub.invalidateTabFrameState(tabId);
       await hub.sendCdp(tabId, "Page.navigateToHistoryEntry", { entryId: entry.id });
-      await waitForTabReady(hub, tabId, "domcontentloaded", 20_000);
+      await hub.waitForNavigation(
+        tabId,
+        "domcontentloaded",
+        prevEpoch,
+        before?.url || "",
+        false,
+        20_000,
+      );
       const info = await chrome.tabs.get(tabId);
       return { tabId, url: info.url || entry.url, title: info.title || "" };
     }
     case "reload": {
       const tabId = await resolveTabId(hub, params, false);
+      const before = await chrome.tabs.get(tabId).catch(() => null);
+      const prevEpoch = hub.getNavEpoch(tabId);
       hub.invalidateTabFrameState(tabId);
       await hub.sendCdp(tabId, "Page.reload", { ignoreCache: Boolean(params.force) });
-      await waitForTabReady(hub, tabId, "domcontentloaded", 20_000);
+      await hub.waitForNavigation(
+        tabId,
+        "domcontentloaded",
+        prevEpoch,
+        before?.url || "",
+        false,
+        20_000,
+      );
       const info = await chrome.tabs.get(tabId);
       return { tabId, url: info.url || "", title: info.title || "" };
     }
@@ -953,25 +520,27 @@ export async function dispatchAction(
       const maxElements = typeof params.max_elements === "number" ? params.max_elements : 120;
       const viewportOnly = Boolean(params.viewport_only);
       const scope = typeof params.scope === "string" ? params.scope : "";
-      return await hub.evalFn(
-        tabId,
-        collectSnapshotInPage,
-        [{ maxElements, viewportOnly, scope }],
-        "ISOLATED",
-      );
+      return await hub.evalRuntime(tabId, "snapshot", [{ maxElements, viewportOnly, scope }]);
     }
     case "read": {
       const tabId = await resolveTabId(hub, params, false);
       const scope = typeof params.scope === "string" ? params.scope : "";
       const maxChars = typeof params.max_chars === "number" ? params.max_chars : 8000;
-      return await hub.evalFn(tabId, extractPageTextInPage, [scope, maxChars], "ISOLATED");
+      const format = typeof params.format === "string" ? params.format : "text";
+      const res = await hub.evalRuntime(tabId, "readPage", [scope, maxChars, format]);
+      if (res && res.ok === false) {
+        throw new Error(res.error || `Failed to read page (scope='${scope}')`);
+      }
+      return res;
     }
     case "click": {
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
       const force = Boolean(params.force);
-      const warmed = await hub.ensureCompositorWarmed(tabId);
+      const compState = hub.getCompositorState(tabId);
+
+      // Fuse click-probe arming right inside resolveTarget to eliminate an extra CDP roundtrip!
       const box = await resolveTargetAcrossNav(
         hub,
         tabId,
@@ -981,151 +550,140 @@ export async function dispatchAction(
         true,
         !force,
         timeoutMs,
+        compState === "suspended" ? null : "click",
       );
-      if (!box.found || box.x === undefined || box.y === undefined || (box.disabled && !force)) {
+      if (
+        !box.found ||
+        box.x === undefined ||
+        box.y === undefined ||
+        box.handleId === undefined ||
+        (box.disabled && !force)
+      ) {
         throw new Error(box.reason || `Cannot click target: ${target}`);
       }
+
       hub.clearOpenedChildren(tabId);
       const clickStartedAt = Date.now();
-      const tabInfoBefore = await chrome.tabs.get(tabId).catch(() => null);
-      const windowTabsBefore =
-        tabInfoBefore?.windowId !== undefined
-          ? await chrome.tabs.query({ windowId: tabInfoBefore.windowId }).catch(() => [])
-          : [];
-      const prevActiveTabId = windowTabsBefore.find((t) => t.active)?.id;
-      const beforeTabIds = new Set(
-        windowTabsBefore.map((t) => t.id).filter((id): id is number => id !== undefined),
-      );
+      const likelyPopup = Boolean(box.blankHref || box.tag === "a");
 
-      let fallbackBlankHref: string | null = null;
-      if (warmed) {
-        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mouseMoved",
-          x: box.x,
-          y: box.y,
-          buttons: 0,
-          pointerType: "mouse",
-        });
-        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mousePressed",
-          x: box.x,
-          y: box.y,
-          button: "left",
-          buttons: 1,
-          clickCount: 1,
-          pointerType: "mouse",
-        });
-        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mouseReleased",
-          x: box.x,
-          y: box.y,
-          button: "left",
-          buttons: 0,
-          clickCount: 1,
-          pointerType: "mouse",
-        });
-      } else {
-        fallbackBlankHref = await hub.evalFn(
-          tabId,
-          (sel: string): string | null => {
-            const g = window as unknown as { __pondRefs?: Map<string, Element> };
-            const queryAllDeep = (css: string): Element[] => {
-              const out: Element[] = [];
-              const seen = new Set<Element>();
-              const visit = (root: Document | ShadowRoot, depth: number): void => {
-                if (depth > 8) return;
-                try {
-                  for (const hit of root.querySelectorAll(css)) {
-                    if (!seen.has(hit)) {
-                      seen.add(hit);
-                      out.push(hit);
-                    }
-                  }
-                } catch {
-                  // ignore
-                }
-                for (const el of root.querySelectorAll("*")) {
-                  if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
-                  if (el.tagName === "IFRAME") {
-                    try {
-                      const doc = (el as HTMLIFrameElement).contentDocument;
-                      if (doc) visit(doc, depth + 1);
-                    } catch {
-                      // cross-origin
-                    }
-                  }
-                }
-              };
-              visit(document, 0);
-              return out;
-            };
-            const resolveOne = (t: string): Element | null => {
-              if (t.startsWith("@e")) return g.__pondRefs?.get(t) ?? null;
-              const hasText = t.match(/^(.*):has-text\((["'])(.*?)\2\)$/);
-              if (hasText) {
-                const base = hasText[1].trim() || "*";
-                const needle = hasText[3];
-                for (const c of queryAllDeep(base)) {
-                  const txt = ((c as HTMLElement).innerText || c.textContent || "").trim();
-                  if (txt.includes(needle)) return c;
-                }
-                return null;
-              }
-              if (t.startsWith("text=")) {
-                const needle = t.slice(5);
-                for (const c of queryAllDeep("button, a, [role='button'], [role='menuitem'], span, div")) {
-                  const txt = ((c as HTMLElement).innerText || c.textContent || "").trim();
-                  if (txt === needle || txt.includes(needle)) return c;
-                }
-                return null;
-              }
-              return queryAllDeep(t)[0] ?? null;
-            };
-            const el = resolveOne(sel);
-            if (!el || el.nodeType !== 1) return null;
-            const htmlEl = el as HTMLElement;
-            const anchor = el.closest("a[href]") as HTMLAnchorElement | null;
-            const blankHref =
-              anchor &&
-              anchor.target &&
-              !["_self", "_parent", "_top"].includes(anchor.target.toLowerCase()) &&
-              anchor.href &&
-              /^https?:\/\//i.test(anchor.href)
-                ? anchor.href
-                : null;
-            let prevented = false;
-            if (blankHref && anchor) {
-              anchor.addEventListener(
-                "click",
-                (e) => {
-                  if (e.defaultPrevented) prevented = true;
-                },
-                { once: true },
-              );
-            }
-            if (typeof htmlEl.focus === "function") htmlEl.focus();
-            if (typeof htmlEl.click === "function") htmlEl.click();
-            return blankHref && !prevented ? blankHref : null;
-          },
-          [target],
-          "ISOLATED",
-          true,
-        );
+      // Only pre-snapshot window tabs when clicking an anchor / target=_blank link.
+      let tabInfoBefore: chrome.tabs.Tab | null = null;
+      let prevActiveTabId: number | undefined;
+      let beforeTabIds: Set<number> | null = null;
+      if (likelyPopup) {
+        tabInfoBefore = await chrome.tabs.get(tabId).catch(() => null);
+        if (tabInfoBefore?.windowId !== undefined) {
+          const windowTabsBefore = await chrome.tabs
+            .query({ windowId: tabInfoBefore.windowId })
+            .catch(() => []);
+          prevActiveTabId = windowTabsBefore.find((t) => t.active)?.id;
+          beforeTabIds = new Set(
+            windowTabsBefore.map((t) => t.id).filter((id): id is number => id !== undefined),
+          );
+        }
       }
-      await new Promise((r) => setTimeout(r, 220));
-      if (tabInfoBefore?.windowId !== undefined) {
-        const afterTabs = await chrome.tabs
-          .query({ windowId: tabInfoBefore.windowId })
-          .catch(() => []);
-        const parentSession = hub.getSessionForTab(tabId);
-        for (const t of afterTabs) {
-          if (t.id !== undefined && !beforeTabIds.has(t.id) && (t.openerTabId === tabId || t.openerTabId === undefined)) {
-            hub.registerOpenedChild(tabId, t.id, t.windowId, parentSession);
+
+      let defaultPrevented = false;
+      let fallbackBlankHref: string | null = null;
+
+      if (compState === "suspended") {
+        // Compositor is known suspended (collapsed background tab) -> instant direct DOM click!
+        try {
+          const fb = await hub.evalRuntime(tabId, "fallbackClick", [box.handleId], true);
+          defaultPrevented = Boolean(fb?.defaultPrevented);
+          fallbackBlankHref = fb?.blankHref || null;
+        } catch (err) {
+          const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          if (
+            !m.includes("inspected target navigated") &&
+            !m.includes("execution context was destroyed") &&
+            !m.includes("cannot find context")
+          ) {
+            throw err;
+          }
+        }
+      } else {
+        await Promise.all([
+          hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: box.x,
+            y: box.y,
+            buttons: 0,
+            pointerType: "mouse",
+          }),
+          hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: box.x,
+            y: box.y,
+            button: "left",
+            buttons: 1,
+            clickCount: 1,
+            pointerType: "mouse",
+          }),
+          hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: box.x,
+            y: box.y,
+            button: "left",
+            buttons: 0,
+            clickCount: 1,
+            pointerType: "mouse",
+          }),
+        ]);
+
+        let delivered = true;
+        try {
+          const probe = await hub.evalRuntime(tabId, "readClickProbe", []);
+          delivered = Boolean(probe?.delivered);
+          defaultPrevented = Boolean(probe?.defaultPrevented);
+        } catch {
+          // Context destroyed by immediate navigation proves the click succeeded!
+          delivered = true;
+        }
+
+        if (delivered) {
+          hub.markCompositorActive(tabId);
+        } else {
+          hub.markCompositorSuspended(tabId);
+          try {
+            const fb = await hub.evalRuntime(tabId, "fallbackClick", [box.handleId], true);
+            defaultPrevented = Boolean(fb?.defaultPrevented);
+            fallbackBlankHref = fb?.blankHref || null;
+          } catch (err) {
+            const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
+            if (
+              !m.includes("inspected target navigated") &&
+              !m.includes("execution context was destroyed") &&
+              !m.includes("cannot find context")
+            ) {
+              throw err;
+            }
           }
         }
       }
+
       let openedTabs = await hub.drainOpenedChildren(tabId);
-      const effectiveBlankHref = fallbackBlankHref || box.blankHref || null;
+      if (likelyPopup && openedTabs.length === 0 && !defaultPrevented) {
+        await hub.waitForChildTab(tabId, box.blankHref ? 130 : 25);
+        if (tabInfoBefore?.windowId !== undefined && beforeTabIds) {
+          const afterTabs = await chrome.tabs
+            .query({ windowId: tabInfoBefore.windowId })
+            .catch(() => []);
+          const parentSession = hub.getSessionForTab(tabId);
+          for (const t of afterTabs) {
+            if (
+              t.id !== undefined &&
+              !beforeTabIds.has(t.id) &&
+              (t.openerTabId === tabId || t.openerTabId === undefined)
+            ) {
+              hub.registerOpenedChild(tabId, t.id, t.windowId, parentSession);
+            }
+          }
+        }
+        openedTabs = await hub.drainOpenedChildren(tabId);
+      }
+
+      const effectiveBlankHref = !defaultPrevented ? fallbackBlankHref || box.blankHref || null : null;
       if (openedTabs.length === 0 && effectiveBlankHref && isUrlAllowed(effectiveBlankHref)) {
         const created = await chrome.tabs.create({
           url: effectiveBlankHref,
@@ -1143,8 +701,7 @@ export async function dispatchAction(
           openedTabs = await hub.drainOpenedChildren(tabId);
         }
       }
-      // If Chrome auto-activated a newly opened target=_blank child tab from a background agent tab,
-      // silently restore the user's previous active tab and keep the Pond group collapsed.
+
       if (
         openedTabs.length > 0 &&
         prevActiveTabId !== undefined &&
@@ -1155,6 +712,7 @@ export async function dispatchAction(
           await hub.collapseWindowGroupsUnlessActive(tabInfoBefore.windowId);
         }
       }
+
       const lastDialog = hub.getLastDialog(tabId);
       return {
         clicked: target,
@@ -1169,7 +727,8 @@ export async function dispatchAction(
       const target = String(params.target || "");
       const value = String(params.value ?? "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 10_000;
-      const warmed = await hub.ensureCompositorWarmed(tabId);
+
+      // Fuse resolveTarget + focus + selectAll into ONE CDP roundtrip!
       const box = await resolveTargetAcrossNav(
         hub,
         tabId,
@@ -1179,75 +738,78 @@ export async function dispatchAction(
         true,
         false,
         timeoutMs,
+        "fill",
       );
-      if (!box.found || box.x === undefined || box.y === undefined) {
+      if (!box.found || box.handleId === undefined) {
         throw new Error(box.reason || `Cannot fill target: ${target}`);
       }
-      if (warmed) {
-        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mousePressed",
-          x: box.x,
-          y: box.y,
-          button: "left",
-          buttons: 1,
-          clickCount: 1,
-          pointerType: "mouse",
-        });
-        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mouseReleased",
-          x: box.x,
-          y: box.y,
-          button: "left",
-          buttons: 0,
-          clickCount: 1,
-          pointerType: "mouse",
-        });
+
+      const prep = box.fillPrep ?? (await hub.evalRuntime(tabId, "prepareFill", [box.handleId], true));
+      if (!prep?.ok) {
+        throw new Error(prep?.reason || `Cannot focus target for fill: ${target}`);
       }
-      const selState = await hub.evalFn(tabId, selectTargetContentsInPage, [target], "ISOLATED");
-      if (!selState.selectedAll) {
+
+      const keyOps: Promise<unknown>[] = [];
+      if (!prep.selectedAll) {
         const selectAllMod =
           typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent)
             ? 4
             : 2;
-        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "rawKeyDown",
-          modifiers: selectAllMod,
-          windowsVirtualKeyCode: 65,
-          key: "a",
-          code: "KeyA",
-        });
-        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "keyUp",
-          modifiers: selectAllMod,
-          windowsVirtualKeyCode: 65,
-          key: "a",
-          code: "KeyA",
-        });
+        keyOps.push(
+          hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+            type: "rawKeyDown",
+            modifiers: selectAllMod,
+            windowsVirtualKeyCode: 65,
+            key: "a",
+            code: "KeyA",
+          }),
+          hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            modifiers: selectAllMod,
+            windowsVirtualKeyCode: 65,
+            key: "a",
+            code: "KeyA",
+          }),
+        );
       }
-      if (selState.hasContent || !selState.selectedAll) {
-        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "rawKeyDown",
-          windowsVirtualKeyCode: 8,
-          key: "Backspace",
-          code: "Backspace",
-        });
-        await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "keyUp",
-          windowsVirtualKeyCode: 8,
-          key: "Backspace",
-          code: "Backspace",
-        });
+
+      if (prep.hasContent || !prep.selectedAll) {
+        keyOps.push(
+          hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+            type: "rawKeyDown",
+            windowsVirtualKeyCode: 8,
+            key: "Backspace",
+            code: "Backspace",
+          }),
+          hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            windowsVirtualKeyCode: 8,
+            key: "Backspace",
+            code: "Backspace",
+          }),
+        );
       }
+
       if (value.length > 0) {
-        await hub.sendCdp(tabId, "Input.insertText", { text: value });
+        keyOps.push(hub.sendCdp(tabId, "Input.insertText", { text: value }));
       }
-      return { filled: target, length: value.length };
+      if (keyOps.length > 0) {
+        await Promise.all(keyOps);
+      }
+
+      // Verify exact value landed; auto-fallback to native prototype setter + InputEvent if needed.
+      const verify = await hub.evalRuntime(tabId, "verifyOrFallbackFill", [box.handleId, value]);
+      return {
+        filled: target,
+        length: verify?.length ?? value.length,
+        ...(verify?.fallbackUsed ? { fallbackUsed: true } : {}),
+      };
     }
     case "select": {
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
       const value = String(params.value ?? "");
-      const res = await hub.evalFn(tabId, selectOptionInPage, [target, value], "ISOLATED");
+      const res = await hub.evalRuntime(tabId, "selectOption", [target, value]);
       if (!res?.ok) {
         throw new Error(res?.reason || `Cannot select '${value}' on ${target}`);
       }
@@ -1255,7 +817,7 @@ export async function dispatchAction(
     }
     case "upload": {
       const tabId = await resolveTabId(hub, params, false);
-      const target = String(params.target || "input[type=\"file\"]");
+      const target = String(params.target || 'input[type="file"]');
       const files = Array.isArray(params.files)
         ? params.files.map((f) => String(f))
         : typeof params.value === "string" && params.value
@@ -1264,30 +826,11 @@ export async function dispatchAction(
       if (files.length === 0) {
         throw new Error("upload requires at least one local file path in 'files'");
       }
-      await hub.sendCdp(tabId, "DOM.enable");
-      await hub.sendCdp(tabId, "DOM.getDocument", { depth: 0 });
-      const locatorExpr = `(() => {
-        const t = ${JSON.stringify(target)};
-        if (t.startsWith("@e")) return (window.__pondRefs && window.__pondRefs.get(t)) || null;
-        const visit = (root, d) => {
-          if (d > 8) return null;
-          try { const hit = root.querySelector(t); if (hit) return hit; } catch {}
-          for (const el of root.querySelectorAll("*")) {
-            if (el.shadowRoot) { const n = visit(el.shadowRoot, d + 1); if (n) return n; }
-            if (el.tagName === "IFRAME") {
-              try { if (el.contentDocument) { const n = visit(el.contentDocument, d + 1); if (n) return n; } } catch {}
-            }
-          }
-          return null;
-        };
-        return visit(document, 0);
-      })()`;
-      const remote = await hub.evalExpr<{ objectId?: string }>(
-        tabId,
-        locatorExpr,
-        "ISOLATED",
-        false,
-      );
+      await Promise.all([
+        hub.sendCdp(tabId, "DOM.enable"),
+        hub.sendCdp(tabId, "DOM.getDocument", { depth: 0 }),
+      ]);
+      const remote = await hub.evalRuntimeRemoteObject(tabId, "locateElement", [target]);
       if (!remote?.objectId) {
         throw new Error(`File input not found: ${target}`);
       }
@@ -1301,32 +844,33 @@ export async function dispatchAction(
       const tabId = await resolveTabId(hub, params, false);
       const keyName = String(params.key || "Enter");
       const combo = parseKeyCombo(keyName);
-      await hub.ensureCompositorWarmed(tabId);
       const downType = combo.text ? "keyDown" : "rawKeyDown";
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: downType,
-        modifiers: combo.modifiers,
-        key: combo.key,
-        code: combo.code,
-        windowsVirtualKeyCode: combo.keyCode,
-        nativeVirtualKeyCode: combo.keyCode,
-        ...(combo.text ? { text: combo.text, unmodifiedText: combo.text } : {}),
-      });
-      await hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        modifiers: combo.modifiers,
-        key: combo.key,
-        code: combo.code,
-        windowsVirtualKeyCode: combo.keyCode,
-        nativeVirtualKeyCode: combo.keyCode,
-      });
+      await Promise.all([
+        hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: downType,
+          modifiers: combo.modifiers,
+          key: combo.key,
+          code: combo.code,
+          windowsVirtualKeyCode: combo.keyCode,
+          nativeVirtualKeyCode: combo.keyCode,
+          ...(combo.text ? { text: combo.text, unmodifiedText: combo.text } : {}),
+        }),
+        hub.sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          modifiers: combo.modifiers,
+          key: combo.key,
+          code: combo.code,
+          windowsVirtualKeyCode: combo.keyCode,
+          nativeVirtualKeyCode: combo.keyCode,
+        }),
+      ]);
       return { pressed: keyName };
     }
     case "hover": {
       const tabId = await resolveTabId(hub, params, false);
       const target = String(params.target || "");
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 5_000;
-      await hub.ensureCompositorWarmed(tabId);
+      const compState = hub.getCompositorState(tabId);
       const box = await resolveTargetAcrossNav(
         hub,
         tabId,
@@ -1336,55 +880,327 @@ export async function dispatchAction(
         true,
         false,
         timeoutMs,
+        compState === "suspended" ? null : "hover",
       );
-      if (!box.found || box.x === undefined || box.y === undefined) {
+      if (!box.found || box.x === undefined || box.y === undefined || box.handleId === undefined) {
         throw new Error(box.reason || `Cannot hover target: ${target}`);
       }
-      await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        x: box.x,
-        y: box.y,
-        buttons: 0,
-        pointerType: "mouse",
-      });
+
+      if (compState === "suspended") {
+        await hub.evalRuntime(tabId, "fallbackHover", [box.handleId]);
+      } else {
+        await hub.sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: box.x,
+          y: box.y,
+          buttons: 0,
+          pointerType: "mouse",
+        });
+        const probe = await hub.evalRuntime(tabId, "readHoverProbe", []).catch(() => ({ delivered: false }));
+        if (probe?.delivered) {
+          hub.markCompositorActive(tabId);
+        } else {
+          hub.markCompositorSuspended(tabId);
+          await hub.evalRuntime(tabId, "fallbackHover", [box.handleId]);
+        }
+      }
       return { hovered: target };
     }
     case "scroll": {
       const tabId = await resolveTabId(hub, params, false);
-      const dy = typeof params.value === "string" ? Number(params.value) || 500 : 500;
-      await hub.evalFn(tabId, (y: number) => window.scrollBy(0, y), [dy], "ISOLATED");
-      return { scrolledY: dy };
+      const target = typeof params.target === "string" && params.target.trim() ? params.target.trim() : undefined;
+      let direction = typeof params.direction === "string" ? params.direction.trim().toLowerCase() : "";
+      let delta: number | undefined;
+      if (typeof params.value === "number" && !Number.isNaN(params.value)) {
+        delta = params.value;
+      } else if (typeof params.value === "string" && params.value.trim()) {
+        const v = params.value.trim().toLowerCase();
+        if (v === "top" || v === "bottom" || v === "up" || v === "down") {
+          direction = v;
+        } else {
+          const parsed = Number(v);
+          if (!Number.isNaN(parsed)) delta = parsed;
+        }
+      }
+      return await hub.evalRuntime(tabId, "scrollPage", [
+        {
+          ...(target ? { target } : {}),
+          ...(direction ? { direction } : {}),
+          ...(delta !== undefined ? { delta } : {}),
+        },
+      ]);
     }
     case "wait": {
       const tabId = await resolveTabId(hub, params, false);
-      const target = String(params.target || "");
-      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 15_000;
-      const box = await resolveTargetAcrossNav(
-        hub,
-        tabId,
-        target,
-        false,
-        false,
-        false,
-        false,
-        timeoutMs,
-      );
-      if (box.found) return { visible: true, target };
-      throw new Error(box.reason || `Timed out after ${timeoutMs}ms waiting for ${target}`);
+      const target = typeof params.target === "string" ? params.target.trim() : "";
+      const text = typeof params.text === "string" ? params.text.trim() : "";
+      const url = typeof params.url === "string" ? params.url.trim() : "";
+      const condition = typeof params.condition === "string" ? params.condition.trim() : "";
+      const state = typeof params.state === "string" ? params.state.trim().toLowerCase() : "visible";
+      const timeoutMs =
+        typeof params.timeout_ms === "number"
+          ? params.timeout_ms
+          : typeof params.value === "string" && !Number.isNaN(Number(params.value))
+            ? Number(params.value)
+            : 15_000;
+
+      if (state === "networkidle") {
+        await hub.waitForNetworkIdle(tabId, timeoutMs);
+        return { ready: true, state: "networkidle" };
+      }
+
+      if (state === "settled" || typeof params.wait_settle_ms === "number") {
+        const quietMs = typeof params.wait_settle_ms === "number" ? params.wait_settle_ms : 300;
+        const settle = await hub.evalRuntime(
+          tabId,
+          "waitForDomSettle",
+          [quietMs, timeoutMs, 0],
+          false,
+          timeoutMs + 3_000,
+        );
+        return { ready: true, state: "settled", ...settle };
+      }
+
+      if (condition) {
+        const world = params.world === "main" ? "MAIN" : "ISOLATED";
+        const deadline = Date.now() + Math.max(0, timeoutMs);
+        while (true) {
+          try {
+            const ok = await hub.evalExpr<unknown>(tabId, `Boolean(${condition})`, world, true, false, 5_000);
+            if (ok) return { ready: true, condition };
+          } catch {
+            // retry until deadline
+          }
+          if (Date.now() >= deadline) {
+            throw new Error(`Timed out after ${timeoutMs}ms waiting for condition: ${condition}`);
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+
+      const safeState: "visible" | "attached" | "hidden" | "detached" =
+        state === "attached" || state === "hidden" || state === "detached" ? state : "visible";
+
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (true) {
+        const remaining = Math.max(100, deadline - Date.now());
+        try {
+          const res = await hub.evalRuntime(
+            tabId,
+            "waitInPage",
+            [{ target, text, url, state: safeState, timeoutMs: remaining }],
+            false,
+            remaining + 5_000,
+          );
+          if (res?.ok) {
+            return {
+              visible: safeState === "visible",
+              ready: true,
+              target: target || res.matched || "",
+            };
+          }
+          throw new Error(res?.reason || `Timed out after ${timeoutMs}ms waiting for ${target || text || url}`);
+        } catch (err) {
+          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          if (
+            Date.now() < deadline &&
+            (msg.includes("cannot find context") ||
+              msg.includes("execution context was destroyed") ||
+              msg.includes("inspected target navigated"))
+          ) {
+            await new Promise((r) => setTimeout(r, 120));
+            continue;
+          }
+          throw err;
+        }
+      }
     }
     case "eval": {
       const tabId = await resolveTabId(hub, params, false);
       const expr = String(params.value || "");
       const world = params.world === "main" ? "MAIN" : "ISOLATED";
-      const value = await hub.evalExpr(tabId, expr, world, true);
+      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 30_000;
+      const value = await hub.evalExpr(tabId, expr, world, true, false, timeoutMs);
       return { value: value ?? null };
+    }
+    case "batch": {
+      if (batchDepth > 0) {
+        throw new Error("Nested batch actions are not allowed");
+      }
+      const steps = Array.isArray(params.steps) ? (params.steps as Record<string, unknown>[]) : [];
+      if (steps.length === 0) {
+        throw new Error("batch requires a non-empty 'steps' array");
+      }
+      if (steps.length > 50) {
+        throw new Error("batch supports at most 50 steps per call");
+      }
+      const tabId = await resolveTabId(hub, params, false);
+      const session = typeof params.session === "string" ? params.session : undefined;
+      const results: Array<{ step: number; action: string; result: unknown }> = [];
+
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i] || {};
+        const stepAction = String(step.action || "");
+        if (!stepAction || stepAction === "batch" || stepAction === "handoff") {
+          throw new Error(`Batch step ${i}: unsupported action '${stepAction}'`);
+        }
+        const merged: Record<string, unknown> = {
+          ...step,
+          tab_id: typeof step.tab_id === "number" ? step.tab_id : tabId,
+          ...(session && !step.session ? { session } : {}),
+        };
+        try {
+          const stepRes = await dispatchAction(hub, stepAction, merged, batchDepth + 1);
+          results.push({ step: i, action: stepAction, result: stepRes });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`Batch step ${i} (${stepAction}) failed: ${msg}`);
+        }
+      }
+      return { completed: results.length, total: steps.length, results };
+    }
+    case "fetch_many": {
+      const urls = Array.isArray(params.urls)
+        ? params.urls.map((u) => String(u || "").trim()).filter(Boolean)
+        : [];
+      if (urls.length === 0) {
+        throw new Error("fetch_many requires a non-empty 'urls' array");
+      }
+      if (urls.length > 16) {
+        throw new Error("fetch_many supports at most 16 URLs per call");
+      }
+      const concurrency = Math.max(
+        1,
+        Math.min(typeof params.concurrency === "number" ? Math.floor(params.concurrency) : 4, 6, urls.length),
+      );
+      const waitUntil = parseWaitUntil(params.wait_until, "domcontentloaded");
+      const waitFor = typeof params.wait_for === "string" ? params.wait_for.trim() : "";
+      const waitSettleMs = typeof params.wait_settle_ms === "number" ? params.wait_settle_ms : 0;
+      const format = typeof params.format === "string" ? params.format.trim().toLowerCase() : "markdown";
+      const scope = typeof params.scope === "string" ? params.scope : "";
+      const maxChars = typeof params.max_chars === "number" ? params.max_chars : 4000;
+      const maxElements = typeof params.max_elements === "number" ? params.max_elements : 80;
+      const perPageTimeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 20_000;
+      const poolSession = `fetch-pool-${Date.now()}`;
+
+      interface FetchManyItem {
+        index: number;
+        url: string;
+        finalUrl?: string;
+        title?: string;
+        ok: boolean;
+        durationMs: number;
+        text?: string;
+        length?: number;
+        truncated?: boolean;
+        links?: Array<{ text: string; href: string }>;
+        lines?: string[];
+        error?: string;
+      }
+
+      const results: FetchManyItem[] = new Array(urls.length);
+      let cursor = 0;
+
+      const runWorker = async () => {
+        let workerTabId: number | null = null;
+        try {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= urls.length) break;
+            const targetUrl = urls[idx];
+            const t0 = Date.now();
+            try {
+              assertNavigableUrl(targetUrl);
+              let isNew = false;
+              let prevEpoch = 0;
+              let prevUrl = "";
+              if (workerTabId === null) {
+                isNew = true;
+                workerTabId = await hub.openNewTab(poolSession, targetUrl);
+              } else {
+                const before = await chrome.tabs.get(workerTabId).catch(() => null);
+                prevUrl = before?.url || "";
+                prevEpoch = hub.getNavEpoch(workerTabId);
+                hub.invalidateTabFrameState(workerTabId);
+                await hub.sendCdp(workerTabId, "Page.navigate", { url: targetUrl }, Math.min(perPageTimeoutMs, 18_000));
+              }
+
+              await hub.waitForNavigation(workerTabId, waitUntil, prevEpoch, prevUrl, isNew, perPageTimeoutMs);
+              if (waitFor) {
+                const w = await hub.evalRuntime(
+                  workerTabId,
+                  "waitInPage",
+                  [{ target: waitFor, state: "visible", timeoutMs: Math.min(perPageTimeoutMs, 10_000) }],
+                  false,
+                  Math.min(perPageTimeoutMs, 10_000) + 2_000,
+                );
+                if (!w?.ok) throw new Error(w?.reason || `wait_for '${waitFor}' timed out`);
+              }
+              if (waitSettleMs > 0) {
+                await hub.evalRuntime(workerTabId, "waitForDomSettle", [waitSettleMs, Math.min(perPageTimeoutMs, 6_000), 40]);
+              }
+
+              const info = await chrome.tabs.get(workerTabId).catch(() => null);
+              if (format === "snapshot") {
+                const snap = await hub.evalRuntime(workerTabId, "snapshot", [{ maxElements, viewportOnly: false, scope }]);
+                results[idx] = {
+                  index: idx,
+                  url: targetUrl,
+                  finalUrl: snap.url || info?.url || targetUrl,
+                  title: snap.title || info?.title || "",
+                  ok: true,
+                  durationMs: Date.now() - t0,
+                  lines: snap.lines,
+                  truncated: snap.truncated,
+                };
+              } else {
+                const readFmt = format === "text" || format === "links" ? format : "markdown";
+                const read = await hub.evalRuntime(workerTabId, "readPage", [scope, maxChars, readFmt]);
+                if (read.ok === false) throw new Error(read.error || "Read failed");
+                results[idx] = {
+                  index: idx,
+                  url: targetUrl,
+                  finalUrl: read.url || info?.url || targetUrl,
+                  title: read.title || info?.title || "",
+                  ok: true,
+                  durationMs: Date.now() - t0,
+                  text: read.text,
+                  length: read.length,
+                  truncated: read.truncated,
+                  ...(read.links ? { links: read.links } : {}),
+                };
+              }
+            } catch (err) {
+              results[idx] = {
+                index: idx,
+                url: targetUrl,
+                ok: false,
+                durationMs: Date.now() - t0,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        } finally {
+          if (workerTabId !== null) {
+            await hub.detachAndMaybeClose(workerTabId, true).catch(() => {});
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      const okCount = results.filter((r) => r?.ok).length;
+      return { count: urls.length, okCount, concurrency, items: results };
     }
     case "screenshot": {
       const tabId = await resolveTabId(hub, params, false);
       const fullPage = Boolean(params.full_page);
       const allowFocus = Boolean(params.allow_focus);
-      const data = await hub.captureTabScreenshot(tabId, fullPage, allowFocus);
-      return { base64: data };
+      const fmtRaw = typeof params.format === "string" ? params.format.toLowerCase() : "png";
+      const format: "png" | "jpeg" | "webp" =
+        fmtRaw === "jpeg" || fmtRaw === "webp" ? fmtRaw : "png";
+      const quality = typeof params.quality === "number" ? params.quality : undefined;
+      const shot = await hub.captureTabScreenshot(tabId, fullPage, allowFocus, format, quality);
+      return { base64: shot.base64, mimeType: shot.mimeType };
     }
     case "capture_arm": {
       const tabId = await resolveTabId(hub, params, false);
@@ -1394,7 +1210,14 @@ export async function dispatchAction(
     case "capture_read": {
       const tabId = await resolveTabId(hub, params, false);
       const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 30_000;
-      const res = await hub.evalFn(tabId, readCapturedBlobInPage, [timeoutMs], "MAIN");
+      const res = await hub.evalFn(
+        tabId,
+        readCapturedBlobInPage,
+        [timeoutMs],
+        "MAIN",
+        false,
+        timeoutMs + 5_000,
+      );
       if (res?.ready) return res;
       throw new Error(`Timed out after ${timeoutMs}ms waiting for Blob download capture`);
     }
@@ -1410,6 +1233,7 @@ export async function dispatchAction(
       const titleText = zh ? "Pond 等待你的操作" : "Pond needs your attention";
       const btnText = zh ? "我已完成，继续" : "I'm done, continue";
       const notifTitle = zh ? "Pond 需要人工接管" : "Pond handoff required";
+      const timeoutMs = typeof params.timeout_ms === "number" ? params.timeout_ms : 600_000;
       hub.setHandoffActive(tabId, true);
       try {
         await hub.expandTabGroup(tabId);
@@ -1428,7 +1252,14 @@ export async function dispatchAction(
         } catch {
           // notifications permission optional
         }
-        await hub.evalFn(tabId, showHandoffBannerInPage, [titleText, message, btnText], "ISOLATED");
+        await hub.evalFn(
+          tabId,
+          showHandoffBannerInPage,
+          [titleText, message, btnText],
+          "ISOLATED",
+          false,
+          timeoutMs,
+        );
         return { resumed: true };
       } finally {
         hub.setHandoffActive(tabId, false);

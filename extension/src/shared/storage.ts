@@ -128,10 +128,39 @@ export async function saveCredentials(creds: PairingCredentials | null): Promise
   }
 }
 
+let logCache: ActivityLogItem[] | null = null;
+let logFlushTimer: ReturnType<typeof setTimeout> | undefined;
+let logHydratePromise: Promise<ActivityLogItem[]> | null = null;
+
+function scheduleLogFlush(): void {
+  if (!hasChromeStorage() || logFlushTimer) return;
+  logFlushTimer = setTimeout(() => {
+    logFlushTimer = undefined;
+    if (logCache) {
+      void chrome.storage.local.set({ [KEYS.LOGS]: logCache }).catch(() => {});
+    }
+  }, 250);
+}
+
 export async function loadActivityLogs(): Promise<ActivityLogItem[]> {
   if (!hasChromeStorage()) return [...previewLogs];
-  const data = await chrome.storage.local.get(KEYS.LOGS);
-  return (data[KEYS.LOGS] as ActivityLogItem[] | undefined) ?? [];
+  if (logCache !== null) return [...logCache];
+  if (!logHydratePromise) {
+    logHydratePromise = chrome.storage.local
+      .get(KEYS.LOGS)
+      .then((data) => {
+        const list = (data[KEYS.LOGS] as ActivityLogItem[] | undefined) ?? [];
+        if (logCache === null) {
+          logCache = list;
+        }
+        return logCache;
+      })
+      .finally(() => {
+        logHydratePromise = null;
+      });
+  }
+  const hydrated = await logHydratePromise;
+  return [...hydrated];
 }
 
 export async function appendActivityLog(entry: ActivityLogItem): Promise<void> {
@@ -139,15 +168,22 @@ export async function appendActivityLog(entry: ActivityLogItem): Promise<void> {
     previewLogs = [entry, ...previewLogs].slice(0, 50);
     return;
   }
-  const list = await loadActivityLogs();
-  const next = [entry, ...list].slice(0, 50);
-  await chrome.storage.local.set({ [KEYS.LOGS]: next });
+  if (logCache === null) {
+    await loadActivityLogs();
+  }
+  logCache = [entry, ...(logCache ?? [])].slice(0, 50);
+  scheduleLogFlush();
 }
 
 export async function clearActivityLogs(): Promise<void> {
   if (!hasChromeStorage()) {
     previewLogs = [];
     return;
+  }
+  logCache = [];
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = undefined;
   }
   await chrome.storage.local.set({ [KEYS.LOGS]: [] });
 }

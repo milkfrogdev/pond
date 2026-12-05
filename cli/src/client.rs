@@ -203,6 +203,8 @@ impl RelayClient {
         let token = load_or_create_relay_token(paths).map_err(|e| e.to_string())?;
         let http = Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
             .timeout(Duration::from_secs(620))
             .build()
             .map_err(|e| e.to_string())?;
@@ -368,22 +370,42 @@ impl RelayClient {
         params: Value,
         timeout_ms: Option<u64>,
     ) -> Result<Value, String> {
-        self.ensure_relay_running().await?;
-        let resp = self
+        let payload = CommandRequest {
+            browser_id,
+            method: method.to_string(),
+            params,
+            timeout_ms,
+        };
+        let url = format!("{}/api/cmd", self.base_url);
+
+        // Optimistic fast path: POST directly without an extra GET /api/status roundtrip.
+        // Only start the local relay and retry once if the TCP connection fails.
+        let resp = match self
             .http
-            .post(format!("{}/api/cmd", self.base_url))
+            .post(&url)
             .bearer_auth(&self.token)
-            .json(&CommandRequest {
-                browser_id,
-                method: method.to_string(),
-                params,
-                timeout_ms,
-            })
+            .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Relay request error: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(e) if e.is_connect() => {
+                self.ensure_relay_running().await?;
+                self.http
+                    .post(&url)
+                    .bearer_auth(&self.token)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|retry_err| format!("Relay request error: {retry_err}"))?
+            }
+            Err(e) => return Err(format!("Relay request error: {e}")),
+        };
 
-        let parsed: CommandResponse = resp.json().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        let parsed: CommandResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("Relay HTTP {status} invalid response ({e}): {}", &body[..body.len().min(200)]))?;
         if !parsed.ok {
             return Err(parsed.error.unwrap_or_else(|| "Unknown browser error".to_string()));
         }

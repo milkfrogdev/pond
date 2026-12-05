@@ -16,8 +16,9 @@ import { dispatchAction } from "./actions";
 import { DebuggerHub } from "./debugger";
 
 const EXT_VERSION =
-  (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version) || "0.1.1";
+  (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.().version) || "0.2.0";
 const KEEPALIVE_ALARM = "pond-keepalive";
+const RELAY_STALE_MS = 45_000;
 
 let settings: PondSettings = {
   relayPort: 19816,
@@ -31,6 +32,9 @@ let hub = new DebuggerHub(settings);
 let socket: WebSocket | null = null;
 let connectionState: ConnectionState = "disconnected";
 let lastError: string | undefined;
+let lastRelayRxAt = 0;
+let inFlightCount = 0;
+let handoffCount = 0;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingPairResolve: ((res: { ok: boolean; error?: string }) => void) | null = null;
@@ -56,6 +60,18 @@ function updateBadge(mode: "off" | "on" | "run" | "wait"): void {
   const spec = map[mode];
   void chrome.action.setBadgeBackgroundColor({ color: spec.color });
   void chrome.action.setBadgeText({ text: spec.text });
+}
+
+function syncBadgeState(): void {
+  if (connectionState !== "connected") {
+    updateBadge("off");
+  } else if (handoffCount > 0) {
+    updateBadge("wait");
+  } else if (inFlightCount > 0) {
+    updateBadge("run");
+  } else {
+    updateBadge("on");
+  }
 }
 
 const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
@@ -86,7 +102,8 @@ function sendFrame(frame: ExtToRelay): void {
           type: "cmd_result",
           id: frame.id,
           ok: false,
-          error: "Response payload exceeds 32 MB WebSocket safety limit; use a viewport screenshot or narrower scope.",
+          error:
+            "Response payload exceeds 32 MB WebSocket safety limit; use a viewport screenshot or narrower scope.",
         }),
       );
     }
@@ -97,7 +114,7 @@ function sendFrame(frame: ExtToRelay): void {
 
 function scheduleReconnect(): void {
   clearTimeout(reconnectTimer);
-  const delays = [1000, 2000, 5000, 10000];
+  const delays = [500, 1500, 4000, 8000];
   const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
@@ -106,17 +123,35 @@ function scheduleReconnect(): void {
 }
 
 async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
+  // Fast health check: if socket is OPEN and recently heard from relay, avoid redundant storage I/O.
+  if (!forcePairCode && socket && socket.readyState === WebSocket.OPEN) {
+    if (lastRelayRxAt > 0 && Date.now() - lastRelayRxAt > RELAY_STALE_MS) {
+      // Half-open dead socket (e.g. after system sleep) -> tear down and reconnect immediately
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      socket = null;
+    } else {
+      return;
+    }
+  }
+
   settings = await loadSettings();
   hub.updateSettings(settings);
   const creds = await loadCredentials();
 
   if (!forcePairCode && !creds) {
     connectionState = "disconnected";
-    updateBadge("off");
+    syncBadgeState();
     return;
   }
 
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+  if (
+    socket &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+  ) {
     if (!forcePairCode) return;
     socket.close();
   }
@@ -133,9 +168,11 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
 
   ws.onopen = () => {
     reconnectAttempt = 0;
+    lastRelayRxAt = Date.now();
   };
 
   ws.onmessage = async (event) => {
+    lastRelayRxAt = Date.now();
     let msg: RelayToExt;
     try {
       msg = JSON.parse(String(event.data)) as RelayToExt;
@@ -179,7 +216,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
       });
       connectionState = "connected";
       lastError = undefined;
-      updateBadge("on");
+      syncBadgeState();
       if (pendingPairResolve) {
         pendingPairResolve({ ok: true });
         pendingPairResolve = null;
@@ -190,7 +227,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
     if (msg.type === "pair_err") {
       connectionState = "error";
       lastError = msg.reason;
-      updateBadge("off");
+      syncBadgeState();
       if (pendingPairResolve) {
         pendingPairResolve({ ok: false, error: msg.reason });
         pendingPairResolve = null;
@@ -202,14 +239,14 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
     if (msg.type === "auth_ok") {
       connectionState = "connected";
       lastError = undefined;
-      updateBadge("on");
+      syncBadgeState();
       return;
     }
 
     if (msg.type === "auth_err") {
       connectionState = "error";
       lastError = msg.reason;
-      updateBadge("off");
+      syncBadgeState();
       if (msg.reason.toLowerCase().includes("not paired")) {
         await saveCredentials(null);
       }
@@ -223,7 +260,11 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
     }
 
     if (msg.type === "cmd") {
-      updateBadge(msg.method === "handoff" ? "wait" : "run");
+      const isHandoff = msg.method === "handoff";
+      inFlightCount += 1;
+      if (isHandoff) handoffCount += 1;
+      syncBadgeState();
+
       const nowTime = new Date().toTimeString().slice(0, 8);
       const startedAt = Date.now();
       let hostLabel = "browser";
@@ -241,7 +282,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
           }
         }
         sendFrame({ type: "cmd_result", id: msg.id, ok: true, result: res });
-        await appendActivityLog({
+        void appendActivityLog({
           id: msg.id,
           time: nowTime,
           action: msg.method,
@@ -253,7 +294,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
         const durationMs = Date.now() - startedAt;
         const reason = err instanceof Error ? err.message : String(err);
         sendFrame({ type: "cmd_result", id: msg.id, ok: false, error: reason });
-        await appendActivityLog({
+        void appendActivityLog({
           id: msg.id,
           time: nowTime,
           action: msg.method,
@@ -263,7 +304,9 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
           detail: reason,
         });
       } finally {
-        updateBadge(connectionState === "connected" ? "on" : "off");
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        if (isHandoff) handoffCount = Math.max(0, handoffCount - 1);
+        syncBadgeState();
       }
     }
   };
@@ -291,7 +334,7 @@ async function connectRelayIfNeeded(forcePairCode?: string): Promise<void> {
       pendingPairResolve({ ok: false, error: lastError || "配对连接已断开，请核对配对码重试" });
       pendingPairResolve = null;
     }
-    updateBadge("off");
+    syncBadgeState();
     void loadCredentials().then((c) => {
       if (c) scheduleReconnect();
     });
@@ -324,17 +367,7 @@ chrome.debugger.onDetach.addListener((source) => {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId === undefined) return;
-  if (method === "Page.frameNavigated") {
-    const frame = (params as { frame?: { parentId?: string } } | undefined)?.frame;
-    if (!frame?.parentId) {
-      hub.invalidateIsolatedContext(source.tabId);
-    }
-  } else if (method === "Page.javascriptDialogOpening") {
-    void hub.handleJavaScriptDialogOpening(
-      source.tabId,
-      (params as { type?: string; message?: string; defaultPrompt?: string; url?: string }) || {},
-    );
-  }
+  hub.handleDebuggerEvent(source.tabId, method, (params as Record<string, unknown>) || {});
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
@@ -413,7 +446,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       await saveCredentials(null);
       socket?.close();
       connectionState = "disconnected";
-      updateBadge("off");
+      syncBadgeState();
       sendResponse({ ok: true });
       return;
     }

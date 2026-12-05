@@ -98,6 +98,10 @@ enum Commands {
         url: String,
         #[arg(long, default_value = "default")]
         session: String,
+        #[arg(long, default_value = "domcontentloaded")]
+        wait_until: String,
+        #[arg(long)]
+        wait_for: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -121,12 +125,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Extract readable text from main/article content of the page
+    /// Extract readable text, markdown, or links from main/article content of the page
     Read {
         #[arg(long)]
         scope: Option<String>,
         #[arg(long, default_value_t = 8000)]
         max_chars: usize,
+        #[arg(long, default_value = "text")]
+        format: String,
         #[arg(long, default_value = "default")]
         session: String,
         #[arg(long)]
@@ -238,7 +244,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Capture a PNG screenshot to disk
+    /// Capture a PNG/JPEG/WebP screenshot to disk
     Screenshot {
         #[arg(long)]
         out: PathBuf,
@@ -246,6 +252,10 @@ enum Commands {
         full_page: bool,
         #[arg(long, help = "Allow briefly activating the tab inside Chrome if background compositor is suspended")]
         allow_focus: bool,
+        #[arg(long, default_value = "png")]
+        format: String,
+        #[arg(long)]
+        quality: Option<u8>,
         #[arg(long, default_value = "default")]
         session: String,
         #[arg(long)]
@@ -552,13 +562,24 @@ async fn run_cli(
             }
             Ok(0)
         }
-        Commands::Open { url, session, json } => {
+        Commands::Open {
+            url,
+            session,
+            wait_until,
+            wait_for,
+            json,
+        } => {
             let client = RelayClient::new(&paths, port)?;
             let res = client
                 .call_cmd(
                     browser_id,
                     "navigate",
-                    json!({ "session": session, "url": url, "wait_until": "domcontentloaded" }),
+                    json!({
+                        "session": session,
+                        "url": url,
+                        "wait_until": wait_until,
+                        "wait_for": wait_for
+                    }),
                     Some(60_000),
                 )
                 .await?;
@@ -647,6 +668,7 @@ async fn run_cli(
         Commands::Read {
             scope,
             max_chars,
+            format,
             session,
             tab,
             json,
@@ -656,11 +678,11 @@ async fn run_cli(
                 .call_cmd(
                     browser_id,
                     "read",
-                    json!({ "session": session, "tab_id": tab, "scope": scope, "max_chars": max_chars }),
+                    json!({ "session": session, "tab_id": tab, "scope": scope, "max_chars": max_chars, "format": format }),
                     Some(20_000),
                 )
                 .await?;
-            if json {
+            if json || format == "links" {
                 print_result(&res, true);
             } else if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
                 println!("{text}");
@@ -852,6 +874,8 @@ async fn run_cli(
             out,
             full_page,
             allow_focus,
+            format,
+            quality,
             session,
             tab,
         } => {
@@ -860,7 +884,14 @@ async fn run_cli(
                 .call_cmd(
                     browser_id,
                     "screenshot",
-                    json!({ "session": session, "tab_id": tab, "full_page": full_page, "allow_focus": allow_focus }),
+                    json!({
+                        "session": session,
+                        "tab_id": tab,
+                        "full_page": full_page,
+                        "allow_focus": allow_focus,
+                        "format": format,
+                        "quality": quality
+                    }),
                     Some(30_000),
                 )
                 .await?;

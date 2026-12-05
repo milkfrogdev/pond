@@ -377,6 +377,142 @@ async function main() {
       await Promise.all(sessions.map((s) => client.cmd("tabs_group_close", { session: s })));
       return `401/403 + 3 schemes + 5 concurrent sessions in ${listDuringConc.pondGroupCount} group`;
     });
+
+    // 21: Precision text= innermost match + <label for> + aria-checked + sr-only filter
+    await runCase(21, "Precision text= ranking, <label for>, aria-checked & sr-only filter", async () => {
+      await client.cmd("navigate", { session: SESSION, url: `${baseUrl}/precision`, wait_until: "load" });
+      const snap = await client.cmd("snapshot", { session: SESSION, max_elements: 40 });
+      const joined = snap.lines.join("\n");
+      assert(joined.includes('input "Work Email" [required]'), `Missing <label for> resolution: ${joined}`);
+      assert(joined.includes('checkbox "Remember me" [checked]'), `Missing aria-checked: ${joined}`);
+      assert(!joined.includes("Skip hidden ghost"), `sr-only ghost leaked into snapshot: ${joined}`);
+
+      await client.cmd("click", { session: SESSION, target: "text=Submit Order" });
+      const out = await client.cmd("eval", {
+        session: SESSION,
+        value: "document.getElementById('prec-click-out').textContent",
+      });
+      assert(out.value === "exact:prec-go-btn", `text= clicked wrong element: ${out.value}`);
+      return "Work Email + [checked] + exact button hit";
+    });
+
+    // 22: tabs_open honesty (opens new tab at actual URL) & session group cleanup
+    await runCase(22, "tabs_open opens real new tab at true URL", async () => {
+      const t1 = await client.cmd("tabs_open", { session: "open-honesty", url: `${baseUrl}/page-a` });
+      const t2 = await client.cmd("tabs_open", { session: "open-honesty", url: `${baseUrl}/page-b` });
+      assert(t1.tabId !== t2.tabId, `Expected distinct tabIds, got ${t1.tabId} and ${t2.tabId}`);
+      assert(t2.url.endsWith("/page-b"), `Expected /page-b URL, got ${t2.url}`);
+      const actualHref = await client.cmd("eval", { tab_id: t2.tabId, value: "location.href" });
+      assert(actualHref.value.endsWith("/page-b"), `Actual DOM href mismatch: ${actualHref.value}`);
+      const closed = await client.cmd("tabs_group_close", { session: "open-honesty" });
+      assert(closed.closedCount === 2, `Expected 2 closed tabs, got ${closed.closedCount}`);
+      return `tab ${t1.tabId} & ${t2.tabId} verified & cleaned`;
+    });
+
+    // 23: Batched multi-step action in a single roundtrip
+    await runCase(23, "Batch multi-step fill + click + eval in 1 roundtrip", async () => {
+      const batch = await client.cmd("batch", {
+        session: SESSION,
+        steps: [
+          { action: "fill", target: "#prec-email", value: "turbo@whitebox.dev" },
+          { action: "click", target: "#prec-go-btn" },
+          { action: "eval", value: "document.getElementById('prec-email').value" },
+        ],
+      });
+      assert(batch.completed === 3, `Expected 3 batch steps completed, got ${JSON.stringify(batch)}`);
+      assert(batch.results[2].result.value === "turbo@whitebox.dev", `Batch eval mismatch: ${JSON.stringify(batch.results[2])}`);
+      return "3 steps in 1 roundtrip";
+    });
+
+    // 24: Read markdown/links + missing scope error + inner container scroll + flexible wait
+    await runCase(24, "Read markdown/links, scope guard, inner scroll & flexible wait", async () => {
+      const md = await client.cmd("read", { session: SESSION, format: "markdown" });
+      assert(md.text.includes("# Precision Guide"), `Markdown heading missing: ${md.text}`);
+      assert(md.text.includes("[Page B Link]("), `Markdown link missing: ${md.text}`);
+      assert(!md.text.includes("Navigation Noise"), `Nav noise leaked into article read: ${md.text}`);
+
+      const links = await client.cmd("read", { session: SESSION, format: "links" });
+      assert(
+        Array.isArray(links.links) && links.links.some((l) => l.text === "Page B Link"),
+        `Links extraction missed Page B Link: ${JSON.stringify(links)}`,
+      );
+
+      const badScopeErr = await client.expectCmdFail("read", { session: SESSION, scope: "#does-not-exist" });
+      assert(badScopeErr.toLowerCase().includes("not found"), `Missing scope should fail loudly: ${badScopeErr}`);
+
+      const scr = await client.cmd("scroll", { session: SESSION, target: "#inner-drawer", direction: "down", value: "400" });
+      assert(scr.scrollY >= 350 && scr.container.includes("inner-drawer"), `Inner scroll failed: ${JSON.stringify(scr)}`);
+
+      const wDelay = await client.cmd("wait", { session: SESSION, timeout_ms: 40 });
+      assert(wDelay.ready === true, `Delay wait failed: ${JSON.stringify(wDelay)}`);
+      const wText = await client.cmd("wait", { session: SESSION, text: "Precision Guide", timeout_ms: 2000 });
+      assert(wText.ready === true, `Text wait failed: ${JSON.stringify(wText)}`);
+      return `md+links+scroll(${scr.scrollY}px)+wait ok`;
+    });
+
+    // 25: preventDefault target=_blank guard + JPEG screenshot format
+    await runCase(25, "preventDefault target=_blank guard & JPEG screenshot", async () => {
+      const clickRes = await client.cmd("click", { session: SESSION, target: "#lnk-prevented-blank" });
+      assert(!clickRes.openedTabs || clickRes.openedTabs.length === 0, `Should not open tab when preventDefault() called: ${JSON.stringify(clickRes)}`);
+      const state = await client.cmd("eval", { session: SESSION, value: "document.getElementById('prevented-out').textContent" });
+      assert(state.value === "prevented-ok", `Click handler did not run: ${state.value}`);
+
+      const jpg = await client.cmd("screenshot", { session: SESSION, format: "jpeg", quality: 75, allow_focus: true });
+      const buf = Buffer.from(jpg.base64, "base64");
+      assert(jpg.mimeType === "image/jpeg" && buf[0] === 0xff && buf[1] === 0xd8, "Invalid JPEG header bytes");
+      return `preventDefault respected + ${buf.length} bytes JPEG`;
+    });
+
+    // 26: One-hop compound navigate (wait_for + wait_settle_ms + inline markdown/snapshot return)
+    await runCase(26, "One-hop compound navigate with inline markdown & snapshot", async () => {
+      const resMd = await client.cmd("navigate", {
+        session: SESSION,
+        url: `${baseUrl}/precision`,
+        wait_until: "domcontentloaded",
+        wait_for: "#prec-go-btn",
+        wait_settle_ms: 100,
+        return: "markdown",
+      });
+      assert(resMd.read && resMd.read.text.includes("# Precision Guide"), `Missing inline markdown: ${JSON.stringify(resMd)}`);
+
+      const resSnap = await client.cmd("navigate", {
+        session: SESSION,
+        url: `${baseUrl}/page-a`,
+        wait_until: "domcontentloaded",
+        return: "snapshot",
+        max_elements: 20,
+      });
+      assert(
+        resSnap.snapshot && resSnap.snapshot.elements.some((e) => e.label === "Go to Page B"),
+        `Missing inline snapshot: ${JSON.stringify(resSnap)}`,
+      );
+      return `inline md (${resMd.read.length} chars) + inline snap (${resSnap.snapshot.elements.length} els)`;
+    });
+
+    // 27: Parallel fetch_many across 4 URLs with partial error resilience & zero tab leak
+    await runCase(27, "Parallel fetch_many (4 URLs, partial error guard, zero tab leak)", async () => {
+      const beforeTabs = (await client.cmd("tabs_list", {})).tabs.length;
+      const fetched = await client.cmd("fetch_many", {
+        urls: [
+          `${baseUrl}/page-a`,
+          `${baseUrl}/page-b`,
+          `${baseUrl}/precision`,
+          "chrome://settings",
+        ],
+        concurrency: 3,
+        format: "markdown",
+        max_chars: 2000,
+      });
+      assert(fetched.count === 4 && fetched.okCount === 3, `Unexpected fetch_many counts: ${JSON.stringify(fetched)}`);
+      assert(fetched.items[0].text.includes("Pond Architecture Overview"), "Item 0 content mismatch");
+      assert(fetched.items[1].text.includes("Arrived at Page B"), "Item 1 content mismatch");
+      assert(fetched.items[2].text.includes("# Precision Guide"), "Item 2 content mismatch");
+      assert(fetched.items[3].ok === false && fetched.items[3].error.toLowerCase().includes("blocked"), "Item 3 should report blocked");
+
+      const afterTabs = (await client.cmd("tabs_list", {})).tabs.length;
+      assert(afterTabs === beforeTabs, `fetch_many leaked tabs: before=${beforeTabs}, after=${afterTabs}`);
+      return `3/4 ok in parallel, 0 leaked tabs`;
+    });
   } finally {
     await client.cmd("tabs_group_close", { session: SESSION }).catch(() => {});
     await fixture.close();
